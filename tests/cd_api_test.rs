@@ -2368,18 +2368,13 @@ async fn test_live_mtls_introspection_and_sse_invalidation_end_to_end() {
 
     let tls_cfg =
         TlsConfig::from_pem_strings(ca_cert.pem(), cli_cert.pem(), cli_key.serialize_pem());
-    let http = tls_cfg
-        .build_reqwest_client_builder()
-        .unwrap()
-        .resolve("node-a.example.invalid", mtls_addr)
-        .build()
-        .unwrap();
-    let introspection = SessionIntrospectionClient::with_client(
+    let introspection = SessionIntrospectionClient::with_options(
         format!("https://node-a.example.invalid:{}", mtls_addr.port()),
-        http,
+        &tls_cfg,
         Duration::from_secs(30),
         Duration::from_secs(5),
         Duration::from_millis(50),
+        Some(mtls_addr),
     )
     .unwrap();
     let sse_handle = introspection.spawn_sse_invalidation_listener();

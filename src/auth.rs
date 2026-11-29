@@ -2,6 +2,7 @@
 //! and live `step-ca` mTLS session introspection + SSE invalidation from `mu-ci-controller`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -19,8 +20,13 @@ use mu_auth::{
 pub use mu_auth::{
     POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
 };
+use rustls::pki_types::ServerName;
 use serde_json::json;
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
 
 use crate::error::TlsError;
 use crate::tls::TlsConfig;
@@ -332,26 +338,57 @@ fn is_full_service_policy(policy: &str) -> bool {
     is_readonly_service_policy(policy) || policy == POLICY_CD_SERVICE_DEPLOY
 }
 
-fn normalize_introspection_base_url(raw: &str) -> Option<String> {
+#[derive(Debug, Clone)]
+struct ParsedHttpsEndpoint {
+    base_url: String,
+    host: String,
+    host_header: String,
+    port: u16,
+    base_path: String,
+}
+
+fn parse_https_endpoint(raw: &str) -> Option<ParsedHttpsEndpoint> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
     let parsed = reqwest::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+    if parsed.scheme() != "https" {
         return None;
     }
-    let base = trimmed
-        .strip_suffix("/internal/auth/v1/sessions")
-        .or_else(|| trimmed.strip_suffix("/internal/auth/v1/events"))
-        .or_else(|| trimmed.strip_suffix("/internal/auth/v1"))
-        .unwrap_or(trimmed)
-        .trim_end_matches('/');
-    if base.is_empty() || !base.starts_with("https://") {
-        None
-    } else {
-        Some(base.to_string())
+    let raw_host = parsed.host_str()?;
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if host.is_empty() {
+        return None;
     }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let host_header = match parsed.port() {
+        Some(explicit_port) => format!("{raw_host}:{explicit_port}"),
+        None => raw_host.to_string(),
+    };
+    let raw_path = parsed.path().trim_end_matches('/');
+    let base_path = raw_path
+        .strip_suffix("/internal/auth/v1/sessions")
+        .or_else(|| raw_path.strip_suffix("/internal/auth/v1/events"))
+        .or_else(|| raw_path.strip_suffix("/internal/auth/v1"))
+        .unwrap_or(raw_path)
+        .trim_end_matches('/')
+        .to_string();
+    let base_url = format!("https://{host_header}{base_path}");
+    Some(ParsedHttpsEndpoint {
+        base_url,
+        host,
+        host_header,
+        port,
+        base_path,
+    })
+}
+
+fn normalize_introspection_base_url(raw: &str) -> Option<String> {
+    parse_https_endpoint(raw).map(|ep| ep.base_url)
 }
 
 /// Configuration for `mu-ci-controller` `step-ca` mTLS session introspection and SSE invalidation.
@@ -504,10 +541,133 @@ impl IntrospectionCacheState {
     }
 }
 
-#[derive(Debug)]
+const MAX_INTROSPECTION_BODY_BYTES: usize = 256 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ChunkParseState {
+    #[default]
+    SizeLine,
+    Data(usize),
+    DataCrLf,
+    Done,
+}
+
+#[derive(Debug, Default)]
+struct ChunkedStreamDecoder {
+    buf: Vec<u8>,
+    state: ChunkParseState,
+}
+
+impl ChunkedStreamDecoder {
+    fn feed(&mut self, incoming: &[u8]) -> Result<(Vec<u8>, bool), String> {
+        if !incoming.is_empty() {
+            self.buf.extend_from_slice(incoming);
+        }
+        let mut out = Vec::new();
+        loop {
+            match self.state {
+                ChunkParseState::SizeLine => {
+                    let Some(rel_end) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    let line_bytes = &self.buf[..rel_end];
+                    let line = std::str::from_utf8(line_bytes)
+                        .map_err(|_| "invalid UTF-8 in HTTP chunk size line".to_string())?;
+                    let hex_len = line.split(';').next().unwrap_or("").trim();
+                    let chunk_len = usize::from_str_radix(hex_len, 16)
+                        .map_err(|_| format!("invalid HTTP chunk length '{hex_len}'"))?;
+                    self.buf.drain(..rel_end + 2);
+                    if chunk_len == 0 {
+                        self.state = ChunkParseState::Done;
+                        return Ok((out, true));
+                    }
+                    self.state = ChunkParseState::Data(chunk_len);
+                }
+                ChunkParseState::Data(rem) => {
+                    let take = rem.min(self.buf.len());
+                    if take == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&self.buf[..take]);
+                    self.buf.drain(..take);
+                    if take == rem {
+                        self.state = ChunkParseState::DataCrLf;
+                    } else {
+                        self.state = ChunkParseState::Data(rem - take);
+                    }
+                }
+                ChunkParseState::DataCrLf => {
+                    if self.buf.len() < 2 {
+                        break;
+                    }
+                    if &self.buf[..2] != b"\r\n" {
+                        return Err("missing CRLF after HTTP chunk payload".to_string());
+                    }
+                    self.buf.drain(..2);
+                    self.state = ChunkParseState::SizeLine;
+                }
+                ChunkParseState::Done => {
+                    return Ok((out, true));
+                }
+            }
+        }
+        Ok((out, false))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HttpResponseHead {
+    status_code: u16,
+    chunked: bool,
+    content_length: Option<usize>,
+}
+
+fn parse_http_response_head(raw_head: &[u8]) -> Result<HttpResponseHead, String> {
+    let head_str =
+        std::str::from_utf8(raw_head).map_err(|_| "non-UTF-8 HTTP response headers".to_string())?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response status line".to_string())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_string())?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(format!("unsupported HTTP response version '{version}'"));
+    }
+    let status_code: u16 = parts
+        .next()
+        .ok_or_else(|| "missing HTTP status code".to_string())?
+        .parse()
+        .map_err(|_| "invalid HTTP status code".to_string())?;
+
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let lname = name.trim().to_ascii_lowercase();
+            let tval = val.trim();
+            if lname == "transfer-encoding" && tval.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            } else if lname == "content-length" {
+                content_length = tval.parse::<usize>().ok();
+            }
+        }
+    }
+
+    Ok(HttpResponseHead {
+        status_code,
+        chunked,
+        content_length,
+    })
+}
+
 struct SessionIntrospectionInner {
-    base_url: String,
-    http: reqwest::Client,
+    endpoint: ParsedHttpsEndpoint,
+    connector: TlsConnector,
+    resolve_addr: Option<SocketAddr>,
     cache_ttl: Duration,
     request_timeout: Duration,
     sse_reconnect_delay: Duration,
@@ -515,8 +675,19 @@ struct SessionIntrospectionInner {
     fetch_count: AtomicU64,
 }
 
+impl std::fmt::Debug for SessionIntrospectionInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionIntrospectionInner")
+            .field("base_url", &self.endpoint.base_url)
+            .field("resolve_addr", &self.resolve_addr)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
 /// Asynchronous `step-ca` mTLS client querying `mu-ci-controller`'s `/internal/auth/v1/sessions/{login}`
-/// endpoint with an SSE-invalidated local cache (`/internal/auth/v1/events`).
+/// endpoint over `tokio_rustls` with an SSE-invalidated local cache (`/internal/auth/v1/events`).
 #[derive(Clone, Debug)]
 pub struct SessionIntrospectionClient {
     inner: Arc<SessionIntrospectionInner>,
@@ -530,66 +701,57 @@ impl SessionIntrospectionClient {
             return Ok(None);
         };
         let tls = cfg.tls_config();
-        let client = Self::build_with_options(
+        let client = Self::with_options(
             url,
             &tls,
             cfg.cache_ttl,
             cfg.request_timeout,
             DEFAULT_SSE_RECONNECT_DELAY,
+            None,
         )?;
         Ok(Some(client))
     }
 
-    /// Constructs a [`SessionIntrospectionClient`] with explicit `base_url` and [`TlsConfig`].
+    /// Constructs a [`SessionIntrospectionClient`] with explicit `https://` `base_url` and [`TlsConfig`].
     pub fn new(base_url: impl Into<String>, tls: &TlsConfig) -> Result<Self, TlsError> {
-        Self::build_with_options(
+        Self::with_options(
             base_url,
             tls,
             DEFAULT_INTROSPECTION_CACHE_TTL,
             DEFAULT_INTROSPECTION_REQUEST_TIMEOUT,
             DEFAULT_SSE_RECONNECT_DELAY,
+            None,
         )
     }
 
-    fn build_with_options(
+    /// Constructs a [`SessionIntrospectionClient`] with explicit `https://` `base_url`, [`TlsConfig`],
+    /// cache/timeout bounds, and optional `SocketAddr` override for synthetic test servers.
+    pub fn with_options(
         base_url: impl Into<String>,
         tls: &TlsConfig,
         cache_ttl: Duration,
         request_timeout: Duration,
         sse_reconnect_delay: Duration,
-    ) -> Result<Self, TlsError> {
-        let http = tls
-            .build_reqwest_client_builder()?
-            .https_only(true)
-            .build()
-            .map_err(|e| {
-                TlsError::InvalidCertificate(format!("Failed to build mTLS client: {e}"))
-            })?;
-        Self::with_client(
-            base_url,
-            http,
-            cache_ttl,
-            request_timeout,
-            sse_reconnect_delay,
-        )
-    }
-
-    /// Constructs a [`SessionIntrospectionClient`] using a caller-supplied [`reqwest::Client`].
-    pub fn with_client(
-        base_url: impl Into<String>,
-        http: reqwest::Client,
-        cache_ttl: Duration,
-        request_timeout: Duration,
-        sse_reconnect_delay: Duration,
+        resolve_addr: Option<SocketAddr>,
     ) -> Result<Self, TlsError> {
         let raw = base_url.into();
-        let normalized = normalize_introspection_base_url(&raw).ok_or_else(|| {
-            TlsError::InvalidCertificate("Auth introspection URL must not be empty".into())
+        let endpoint = parse_https_endpoint(&raw).ok_or_else(|| {
+            TlsError::InvalidCertificate(
+                "Auth introspection URL must be a valid https:// URL".into(),
+            )
         })?;
+        ServerName::try_from(endpoint.host.clone()).map_err(|_| {
+            TlsError::InvalidCertificate(format!(
+                "Invalid TLS server name '{}' in auth introspection URL",
+                endpoint.host
+            ))
+        })?;
+        let connector = tls.build_tls_connector()?;
         Ok(Self {
             inner: Arc::new(SessionIntrospectionInner {
-                base_url: normalized,
-                http,
+                endpoint,
+                connector,
+                resolve_addr,
                 cache_ttl,
                 request_timeout,
                 sse_reconnect_delay,
@@ -602,19 +764,33 @@ impl SessionIntrospectionClient {
     /// Normalized introspection base URL.
     #[must_use]
     pub fn base_url(&self) -> &str {
-        &self.inner.base_url
+        &self.inner.endpoint.base_url
+    }
+
+    fn session_path(&self, login: &str) -> String {
+        format!(
+            "{}/internal/auth/v1/sessions/{login}",
+            self.inner.endpoint.base_path
+        )
+    }
+
+    fn events_path(&self) -> String {
+        format!("{}/internal/auth/v1/events", self.inner.endpoint.base_path)
     }
 
     /// Endpoint URL queried for `login`: `{base_url}/internal/auth/v1/sessions/{login}`.
     #[must_use]
     pub fn session_url(&self, login: &str) -> String {
-        format!("{}/internal/auth/v1/sessions/{login}", self.inner.base_url)
+        format!(
+            "{}/internal/auth/v1/sessions/{login}",
+            self.inner.endpoint.base_url
+        )
     }
 
     /// Endpoint URL queried for SSE invalidation events: `{base_url}/internal/auth/v1/events`.
     #[must_use]
     pub fn events_url(&self) -> String {
-        format!("{}/internal/auth/v1/events", self.inner.base_url)
+        format!("{}/internal/auth/v1/events", self.inner.endpoint.base_url)
     }
 
     /// Number of remote HTTP introspection queries issued by this client (diagnostics/tests).
@@ -665,7 +841,138 @@ impl SessionIntrospectionClient {
         }
     }
 
-    /// Resolves `login` from the SSE-invalidated cache or queries `GET /internal/auth/v1/sessions/{login}`.
+    async fn connect_mtls(&self) -> Result<TlsStream<TcpStream>, String> {
+        let timeout = self.inner.request_timeout;
+        let tcp = match self.inner.resolve_addr {
+            Some(addr) => tokio::time::timeout(timeout, TcpStream::connect(addr))
+                .await
+                .map_err(|_| "mTLS TCP connect timed out".to_string())?
+                .map_err(|e| format!("mTLS TCP connect failed: {e}"))?,
+            None => tokio::time::timeout(
+                timeout,
+                TcpStream::connect((self.inner.endpoint.host.as_str(), self.inner.endpoint.port)),
+            )
+            .await
+            .map_err(|_| "mTLS TCP connect timed out".to_string())?
+            .map_err(|e| format!("mTLS TCP connect failed: {e}"))?,
+        };
+        let server_name = ServerName::try_from(self.inner.endpoint.host.clone())
+            .map_err(|_| "invalid TLS server name".to_string())?;
+        tokio::time::timeout(timeout, self.inner.connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| "mTLS handshake timed out".to_string())?
+            .map_err(|e| format!("mTLS handshake failed: {e}"))
+    }
+
+    async fn send_mtls_get(
+        &self,
+        stream: &mut TlsStream<TcpStream>,
+        path: &str,
+        accept: &str,
+    ) -> Result<(HttpResponseHead, Vec<u8>), String> {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n",
+            self.inner.endpoint.host_header
+        );
+        tokio::time::timeout(self.inner.request_timeout, stream.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| "mTLS HTTP request write timed out".to_string())?
+            .map_err(|e| format!("mTLS HTTP request write failed: {e}"))?;
+        tokio::time::timeout(self.inner.request_timeout, stream.flush())
+            .await
+            .map_err(|_| "mTLS HTTP request flush timed out".to_string())?
+            .map_err(|e| format!("mTLS HTTP request flush failed: {e}"))?;
+
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(self.inner.request_timeout, stream.read(&mut tmp))
+                .await
+                .map_err(|_| "mTLS HTTP response header read timed out".to_string())?
+                .map_err(|e| format!("mTLS HTTP response header read failed: {e}"))?;
+            if n == 0 {
+                return Err("mTLS peer closed connection before HTTP headers".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = parse_http_response_head(&buf[..pos])?;
+                let leftover = buf[pos + 4..].to_vec();
+                return Ok((head, leftover));
+            }
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return Err("mTLS HTTP response headers exceeded maximum size".to_string());
+            }
+        }
+    }
+
+    async fn fetch_session_over_mtls(&self, login: &str) -> Result<(u16, Vec<u8>), String> {
+        let mut stream = self.connect_mtls().await?;
+        let path = self.session_path(login);
+        let (head, leftover) = self
+            .send_mtls_get(&mut stream, &path, "application/json")
+            .await?;
+
+        if head.chunked {
+            let mut decoder = ChunkedStreamDecoder::default();
+            let (mut body, mut done) = decoder.feed(&leftover)?;
+            let mut tmp = [0u8; 4096];
+            while !done {
+                let n = tokio::time::timeout(self.inner.request_timeout, stream.read(&mut tmp))
+                    .await
+                    .map_err(|_| "mTLS HTTP body read timed out".to_string())?
+                    .map_err(|e| format!("mTLS HTTP body read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                let (chunk_out, chunk_done) = decoder.feed(&tmp[..n])?;
+                body.extend_from_slice(&chunk_out);
+                if body.len() > MAX_INTROSPECTION_BODY_BYTES {
+                    return Err("mTLS introspection response exceeded size limit".to_string());
+                }
+                done = chunk_done;
+            }
+            return Ok((head.status_code, body));
+        }
+
+        let mut body = leftover;
+        if let Some(expected_len) = head.content_length {
+            if expected_len > MAX_INTROSPECTION_BODY_BYTES {
+                return Err("mTLS introspection response exceeded size limit".to_string());
+            }
+            let mut tmp = [0u8; 4096];
+            while body.len() < expected_len {
+                let n = tokio::time::timeout(self.inner.request_timeout, stream.read(&mut tmp))
+                    .await
+                    .map_err(|_| "mTLS HTTP body read timed out".to_string())?
+                    .map_err(|e| format!("mTLS HTTP body read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(expected_len);
+            return Ok((head.status_code, body));
+        }
+
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(self.inner.request_timeout, stream.read(&mut tmp))
+                .await
+                .map_err(|_| "mTLS HTTP body read timed out".to_string())?
+                .map_err(|e| format!("mTLS HTTP body read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+            if body.len() > MAX_INTROSPECTION_BODY_BYTES {
+                return Err("mTLS introspection response exceeded size limit".to_string());
+            }
+        }
+        Ok((head.status_code, body))
+    }
+
+    /// Resolves `login` from the SSE-invalidated cache or queries `GET /internal/auth/v1/sessions/{login}`
+    /// over `step-ca` mTLS.
     ///
     /// Fails closed (`403 Forbidden`) whenever the session is missing, expired, revoked, mismatched,
     /// or the introspection endpoint is unreachable.
@@ -692,49 +999,35 @@ impl SessionIntrospectionClient {
         };
 
         self.inner.fetch_count.fetch_add(1, Ordering::Relaxed);
-        let url_str = self.session_url(&valid_login);
-        let url = reqwest::Url::parse(&url_str)
-            .ok()
-            .filter(|u| u.scheme() == "https" && u.host_str().is_some())
-            .ok_or_else(|| {
-                AuthRejection::forbidden(
-                    "authorization_denied",
-                    "session introspection URL must use https://",
-                )
-            })?;
-        let response = self
-            .inner
-            .http
-            .get(url)
-            .timeout(self.inner.request_timeout)
-            .send()
-            .await
-            .map_err(|err| {
-                self.invalidate_login(&key);
-                AuthRejection::forbidden(
-                    "authorization_denied",
-                    format!("session introspection request failed: {err}"),
-                )
-            })?;
+        let (status_code, body) =
+            self.fetch_session_over_mtls(&valid_login)
+                .await
+                .map_err(|err| {
+                    self.invalidate_login(&key);
+                    AuthRejection::forbidden(
+                        "authorization_denied",
+                        format!("session introspection request failed: {err}"),
+                    )
+                })?;
 
-        if !response.status().is_success() {
+        if !(200..300).contains(&status_code) {
             self.invalidate_login(&key);
             return Err(AuthRejection::forbidden(
                 "authorization_denied",
                 format!(
-                    "session introspection rejected operator '{valid_login}' with status {}",
-                    response.status().as_u16()
+                    "session introspection rejected operator '{valid_login}' with status {status_code}"
                 ),
             ));
         }
 
-        let parsed: SessionIntrospectionResponse = response.json().await.map_err(|err| {
-            self.invalidate_login(&key);
-            AuthRejection::forbidden(
-                "authorization_denied",
-                format!("invalid session introspection payload: {err}"),
-            )
-        })?;
+        let parsed: SessionIntrospectionResponse =
+            serde_json::from_slice(&body).map_err(|err| {
+                self.invalidate_login(&key);
+                AuthRejection::forbidden(
+                    "authorization_denied",
+                    format!("invalid session introspection payload: {err}"),
+                )
+            })?;
 
         if !parsed.principal.trim().eq_ignore_ascii_case(&valid_login) {
             self.invalidate_login(&key);
@@ -778,55 +1071,86 @@ impl SessionIntrospectionClient {
         Ok(parsed)
     }
 
-    /// Connects once to `GET /internal/auth/v1/events` and processes SSE invalidation frames
-    /// until the stream closes or errors, clearing cached entries on disconnect.
+    fn process_sse_bytes(&self, bytes: &[u8], sse_buffer: &mut String) {
+        let chunk_text = String::from_utf8_lossy(bytes);
+        for line_chunk in chunk_text.split_inclusive('\n') {
+            if let Some(stripped) = line_chunk.strip_suffix("\r\n") {
+                sse_buffer.push_str(stripped);
+                sse_buffer.push('\n');
+            } else {
+                sse_buffer.push_str(line_chunk);
+            }
+        }
+        parse_sse_chunk_buffer(sse_buffer, |ev| {
+            self.apply_invalidation_event(&ev);
+        });
+    }
+
+    /// Connects once to `GET /internal/auth/v1/events` over `step-ca` mTLS and processes SSE
+    /// invalidation frames until the stream closes or errors, clearing cached entries on disconnect.
     pub async fn run_sse_stream_once(&self) -> Result<(), String> {
-        let events_url_str = self.events_url();
-        let events_url = reqwest::Url::parse(&events_url_str)
-            .ok()
-            .filter(|u| u.scheme() == "https" && u.host_str().is_some())
-            .ok_or_else(|| {
-                self.clear_cache();
-                "SSE introspection URL must use https://".to_string()
-            })?;
-        let resp = self
-            .inner
-            .http
-            .get(events_url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send()
+        let mut stream = self.connect_mtls().await.inspect_err(|_| {
+            self.clear_cache();
+        })?;
+        let path = self.events_path();
+        let (head, leftover) = self
+            .send_mtls_get(&mut stream, &path, "text/event-stream")
             .await
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.clear_cache();
-                format!("SSE connect failed: {e}")
             })?;
 
-        if !resp.status().is_success() {
+        if !(200..300).contains(&head.status_code) {
             self.clear_cache();
-            return Err(format!("SSE endpoint returned status {}", resp.status()));
+            return Err(format!("SSE endpoint returned status {}", head.status_code));
         }
 
-        let mut resp = resp;
-        let mut buffer = String::new();
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    let chunk_text = String::from_utf8_lossy(&chunk);
-                    for line_chunk in chunk_text.split_inclusive('\n') {
-                        if let Some(stripped) = line_chunk.strip_suffix("\r\n") {
-                            buffer.push_str(stripped);
-                            buffer.push('\n');
-                        } else {
-                            buffer.push_str(line_chunk);
-                        }
-                    }
-                    parse_sse_chunk_buffer(&mut buffer, |ev| {
-                        self.apply_invalidation_event(&ev);
-                    });
+        let mut sse_buffer = String::new();
+        let mut chunked = if head.chunked {
+            Some(ChunkedStreamDecoder::default())
+        } else {
+            None
+        };
+
+        if !leftover.is_empty() {
+            if let Some(ref mut decoder) = chunked {
+                let (decoded, done) = decoder.feed(&leftover).inspect_err(|_| {
+                    self.clear_cache();
+                })?;
+                if !decoded.is_empty() {
+                    self.process_sse_bytes(&decoded, &mut sse_buffer);
                 }
-                Ok(None) => {
+                if done {
                     self.clear_cache();
                     return Ok(());
+                }
+            } else {
+                self.process_sse_bytes(&leftover, &mut sse_buffer);
+            }
+        }
+
+        let mut tmp = [0u8; 4096];
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) => {
+                    self.clear_cache();
+                    return Ok(());
+                }
+                Ok(n) => {
+                    if let Some(ref mut decoder) = chunked {
+                        let (decoded, done) = decoder.feed(&tmp[..n]).inspect_err(|_| {
+                            self.clear_cache();
+                        })?;
+                        if !decoded.is_empty() {
+                            self.process_sse_bytes(&decoded, &mut sse_buffer);
+                        }
+                        if done {
+                            self.clear_cache();
+                            return Ok(());
+                        }
+                    } else {
+                        self.process_sse_bytes(&tmp[..n], &mut sse_buffer);
+                    }
                 }
                 Err(e) => {
                     self.clear_cache();
@@ -2348,38 +2672,29 @@ mod tests {
 
         let tls_cfg =
             TlsConfig::from_pem_strings(ca_cert.pem(), cli_cert.pem(), cli_key.serialize_pem());
-        let http = tls_cfg
-            .build_reqwest_client_builder()
-            .unwrap()
-            .resolve("node-a.example.invalid", mtls_addr)
-            .build()
-            .unwrap();
         let base_url = format!("https://node-a.example.invalid:{}", mtls_addr.port());
-        let client = SessionIntrospectionClient::with_client(
+        let client = SessionIntrospectionClient::with_options(
             base_url.clone(),
-            http,
+            &tls_cfg,
             Duration::from_secs(30),
             Duration::from_secs(5),
             Duration::from_millis(50),
+            Some(mtls_addr),
         )
         .unwrap();
 
         // Client without mTLS client certificate must fail closed at TLS handshake.
-        let ca_only_http = TlsConfig {
+        let ca_only_tls = TlsConfig {
             ca_cert_pem: Some(ca_cert.pem()),
             ..Default::default()
-        }
-        .build_reqwest_client_builder()
-        .unwrap()
-        .resolve("node-a.example.invalid", mtls_addr)
-        .build()
-        .unwrap();
-        let no_cert_client = SessionIntrospectionClient::with_client(
+        };
+        let no_cert_client = SessionIntrospectionClient::with_options(
             base_url,
-            ca_only_http,
+            &ca_only_tls,
             Duration::from_secs(30),
             Duration::from_secs(5),
             Duration::from_millis(50),
+            Some(mtls_addr),
         )
         .unwrap();
         assert!(no_cert_client.lookup_or_fetch("bob", now).await.is_err());
@@ -2468,5 +2783,16 @@ mod tests {
         sse_handle.abort();
         mtls_handle.abort();
         backend_handle.abort();
+    }
+
+    #[test]
+    fn test_chunked_stream_decoder_handles_split_chunks() {
+        let mut dec = ChunkedStreamDecoder::default();
+        let (out1, done1) = dec.feed(b"5\r\nhello").unwrap();
+        assert_eq!(out1, b"hello");
+        assert!(!done1);
+        let (out2, done2) = dec.feed(b"\r\n6;ext=1\r\n world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(out2, b" world");
+        assert!(done2);
     }
 }
