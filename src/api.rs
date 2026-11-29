@@ -31,12 +31,13 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
 use crate::auth::{
-    load_secret_file, AuthRejection, AuthorizedCaller, CdAuthorizer, POLICY_AB_ROLLBACK,
-    POLICY_AB_SLOTS_READ, POLICY_CD_RUNS_READ, POLICY_CD_SERVICE_DEPLOY,
+    load_secret_file, AuthIntrospectionConfig, AuthRejection, AuthorizedCaller, CdAuthorizer,
+    SessionIntrospectionClient, POLICY_AB_ROLLBACK, POLICY_AB_SLOTS_READ, POLICY_CD_RUNS_READ,
+    POLICY_CD_SERVICE_DEPLOY,
 };
 use crate::cd_state::{
     evaluate_gate, now_epoch_ms, AbRollbackRequestDto, CdEvent, CdStateStore, DeploymentRecord,
-    GateOutcome, GateTestView, GateVerdict, LeaseView, RollbackReason, Slot,
+    GateOutcome, GateTestView, GateVerdict, LeaseView, RollbackReason, SkipReasonDto, Slot,
 };
 use crate::contract::MuConDeConfig;
 use crate::error::{OrchestratorError, PolicyRepoError};
@@ -45,7 +46,9 @@ use crate::policy_repo::{
     normalize_arch_digest_map, validate_git_commit_sha, validate_service_identifier,
     validate_sha256_hex, ArchDigestMaps, PolicyRepository,
 };
-use mu_observable_ipc::TraceContext;
+use mu_observable_ipc::{
+    DeterministicSecretRedactor, SecretRedactor, TraceContext, REDACTED_PLACEHOLDER,
+};
 
 /// Default `limit` for `GET /api/cd/deployments` and `GET /api/cd/runs`.
 pub const DEFAULT_DEPLOYMENTS_LIMIT: usize = 20;
@@ -70,6 +73,8 @@ pub struct CdApiConfig {
     /// GitHub logins bootstrapped with baseline CD/A|B read + gate-inspector folios
     /// (`MU_CD_CONTROLLER_OPERATOR_USERS` / `MUCONDE_OPERATOR_USERS`, comma-separated).
     pub operator_users: Vec<String>,
+    /// Live `step-ca` mTLS session introspection + SSE invalidation configuration.
+    pub auth_introspection: AuthIntrospectionConfig,
 }
 
 impl std::fmt::Debug for CdApiConfig {
@@ -83,6 +88,7 @@ impl std::fmt::Debug for CdApiConfig {
             )
             .field("proxy_secret_file", &self.proxy_secret_file)
             .field("operator_users", &self.operator_users)
+            .field("auth_introspection", &self.auth_introspection)
             .finish()
     }
 }
@@ -149,6 +155,7 @@ impl CdApiConfig {
             )
             .map(PathBuf::from),
             operator_users,
+            auth_introspection: AuthIntrospectionConfig::from_env_lookup(lookup),
         }
     }
 }
@@ -244,6 +251,14 @@ impl CdApiState {
         self
     }
 
+    /// Configures live `step-ca` mTLS session introspection + SSE invalidation on the underlying
+    /// [`CdAuthorizer`].
+    #[must_use]
+    pub fn with_auth_introspection(mut self, client: SessionIntrospectionClient) -> Self {
+        self.authorizer = self.authorizer.with_introspection_client(client);
+        self
+    }
+
     /// Bootstraps configured operator logins (e.g. from `MU_CD_CONTROLLER_OPERATOR_USERS` or
     /// `MUCONDE_OPERATOR_USERS`) on the underlying [`CdAuthorizer`].
     #[must_use]
@@ -269,14 +284,387 @@ struct ErrorBody {
     error: &'static str,
 }
 
-fn authorize(
+async fn authorize(
     state: &CdApiState,
     headers: &HeaderMap,
     required_policy: &str,
 ) -> Result<AuthorizedCaller, AuthRejection> {
     state
         .authorizer
-        .authorize_at(headers, required_policy, now_epoch_ms())
+        .authorize_request_at(headers, required_policy, now_epoch_ms())
+        .await
+}
+
+/// Canonical placeholder replacing redacted local host paths when `*:unredacted.read` is absent.
+pub const REDACTED_PATH_PLACEHOLDER: &str = "[REDACTED_PATH]";
+/// Canonical placeholder replacing redacted IPv4/IPv6 addresses when `*:unredacted.read` is absent.
+pub const REDACTED_IP_PLACEHOLDER: &str = "[REDACTED_IP]";
+
+const COMPOUND_SECRET_SUFFIXES: &[&str] = &[
+    "_secret",
+    "-secret",
+    "_token",
+    "-token",
+    "_password",
+    "-password",
+    "private_key",
+    "private-key",
+    "signing_key",
+    "signing-key",
+    "secret_key",
+    "secret-key",
+    "encryption_key",
+    "encryption-key",
+    "api_key",
+    "api-key",
+];
+
+const LOCAL_HOST_PATH_ROOTS: &[&str] = &[
+    "/var/",
+    "/etc/",
+    "/srv/",
+    "/tmp/",
+    "/home/",
+    "/Users/",
+    "/opt/",
+    "/run/",
+    "/usr/",
+    "/root/",
+    "/mnt/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/lib/",
+    "/lib64/",
+    "/bin/",
+    "/sbin/",
+    "/private/",
+    "/Volumes/",
+    "/System/",
+    "/Library/",
+];
+
+fn scrub_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_idx) = rest.find("://") {
+        let after_scheme = scheme_idx + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_rel) = authority.rfind('@') {
+            if authority[..at_rel].contains(':') {
+                out.push_str(REDACTED_PLACEHOLDER);
+                out.push('@');
+                out.push_str(&authority[at_rel + 1..]);
+                rest = &tail[auth_end..];
+                continue;
+            }
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_compound_secret_kvs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let ident = &input[start..i];
+            let lower = ident.to_ascii_lowercase();
+            let is_secret_key = COMPOUND_SECRET_SUFFIXES
+                .iter()
+                .any(|suffix| lower.ends_with(suffix));
+            if is_secret_key && i < len && (bytes[i] == b'=' || bytes[i] == b':') {
+                let mut cursor = i + 1;
+                while cursor < len && bytes[cursor] == b' ' {
+                    cursor += 1;
+                }
+                let quote = if cursor < len && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                    let q = bytes[cursor];
+                    cursor += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                out.push_str(&input[start..cursor]);
+                if input[cursor..].starts_with(REDACTED_PLACEHOLDER) {
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    cursor += REDACTED_PLACEHOLDER.len();
+                } else {
+                    let val_start = cursor;
+                    if let Some(q) = quote {
+                        while cursor < len && bytes[cursor] != q {
+                            cursor += 1;
+                        }
+                    } else {
+                        while cursor < len
+                            && !bytes[cursor].is_ascii_whitespace()
+                            && !matches!(
+                                bytes[cursor],
+                                b',' | b';' | b'&' | b'"' | b'\'' | b')' | b'}' | b']'
+                            )
+                        {
+                            cursor += 1;
+                        }
+                    }
+                    if cursor > val_start {
+                        out.push_str(REDACTED_PLACEHOLDER);
+                    }
+                }
+                if let Some(q) = quote {
+                    if cursor < len && bytes[cursor] == q {
+                        out.push(q as char);
+                        cursor += 1;
+                    }
+                }
+                i = cursor;
+                continue;
+            }
+            out.push_str(ident);
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Unconditionally scrubs tokens, passwords, private keys, and URL credentials from diagnostic
+/// text regardless of `*:unredacted.read` grants.
+#[must_use]
+pub fn scrub_secrets(input: &str) -> String {
+    let url_scrubbed = scrub_url_userinfo(input);
+    let base_scrubbed = DeterministicSecretRedactor::new().redact(&url_scrubbed);
+    scrub_compound_secret_kvs(&base_scrubbed)
+}
+
+fn is_path_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b')' | b']' | b'>' | b',' | b';' | b'`' | b'{' | b'}'
+        )
+}
+
+fn is_valid_path_boundary_before(prefix: &str) -> bool {
+    let Some(prev) = prefix.as_bytes().last().copied() else {
+        return true;
+    };
+    if prefix.ends_with(":/") || prefix.ends_with("://") {
+        return false;
+    }
+    for method in [
+        "GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ",
+    ] {
+        if prefix.ends_with(method) {
+            return false;
+        }
+    }
+    prev.is_ascii_whitespace()
+        || matches!(
+            prev,
+            b'=' | b':' | b'(' | b'[' | b'"' | b'\'' | b',' | b'<' | b';'
+        )
+}
+
+fn is_local_unix_path_candidate(path: &str) -> bool {
+    if path.len() < 2 || !path.starts_with('/') {
+        return false;
+    }
+    if LOCAL_HOST_PATH_ROOTS
+        .iter()
+        .any(|root| path.starts_with(root) && path.len() > root.len())
+    {
+        return true;
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    segments.iter().all(|seg| {
+        !seg.starts_with("REDACTED")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'@'))
+    })
+}
+
+fn parse_ipv4_at(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    for octet_idx in 0..4 {
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() && idx - start < 3 {
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+        let octet_str = &s[start..idx];
+        if octet_str.len() > 1 && octet_str.starts_with('0') {
+            return None;
+        }
+        let val: u16 = octet_str.parse().ok()?;
+        if val > 255 {
+            return None;
+        }
+        if octet_idx < 3 {
+            if idx >= bytes.len() || bytes[idx] != b'.' {
+                return None;
+            }
+            idx += 1;
+        }
+    }
+    if idx < bytes.len()
+        && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'.' || bytes[idx] == b'_')
+    {
+        return None;
+    }
+    Some(idx)
+}
+
+fn is_ipv6_body(candidate: &str) -> bool {
+    if !candidate.contains("::") && candidate.matches(':').count() < 2 {
+        return false;
+    }
+    if candidate.contains("REDACTED") {
+        return false;
+    }
+    candidate
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        && candidate.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// Redacts local filesystem paths (`[REDACTED_PATH]`) and IPv4/IPv6 addresses (`[REDACTED_IP]`)
+/// from diagnostic logs when the viewer lacks `cd:unredacted.read` / `ab:unredacted.read`.
+#[must_use]
+pub fn redact_host_paths_and_ips(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // 1. file:// URI
+        if input[i..].starts_with("file://") {
+            let mut end = i + 7;
+            while end < len && !is_path_terminator(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(REDACTED_PATH_PLACEHOLDER);
+            i = end;
+            continue;
+        }
+
+        // 2. Bracketed IPv6 literal, e.g. [::1] or [2001:db8::1]
+        if bytes[i] == b'[' {
+            if let Some(close_rel) = input[i + 1..].find(']') {
+                let inner = &input[i + 1..i + 1 + close_rel];
+                if is_ipv6_body(inner) {
+                    out.push_str(REDACTED_IP_PLACEHOLDER);
+                    i = i + 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Windows drive path, e.g. C:\Users\runner\app
+        if i + 3 <= len
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && bytes[i + 2] == b'\\'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut end = i + 3;
+            while end < len && !is_path_terminator(bytes[end]) {
+                end += 1;
+            }
+            if end > i + 3 {
+                out.push_str(REDACTED_PATH_PLACEHOLDER);
+                i = end;
+                continue;
+            }
+        }
+
+        // 4. Local Unix absolute path
+        if bytes[i] == b'/' && is_valid_path_boundary_before(&input[..i]) {
+            let mut end = i + 1;
+            while end < len && !is_path_terminator(bytes[end]) {
+                end += 1;
+            }
+            let candidate = &input[i..end];
+            if is_local_unix_path_candidate(candidate) {
+                out.push_str(REDACTED_PATH_PLACEHOLDER);
+                i = end;
+                continue;
+            }
+        }
+
+        // 5. IPv4 literal
+        let ipv4_boundary = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'.'
+                && bytes[i - 1] != b'_');
+        if ipv4_boundary && bytes[i].is_ascii_digit() {
+            if let Some(ip_len) = parse_ipv4_at(&input[i..]) {
+                out.push_str(REDACTED_IP_PLACEHOLDER);
+                i += ip_len;
+                continue;
+            }
+        }
+
+        // 6. Unbracketed IPv6 literal (must contain "::" or >= 3 colons to avoid false positives on words/times)
+        let ipv6_boundary =
+            i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b':');
+        if ipv6_boundary && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut end = i;
+            while end < len && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':') {
+                end += 1;
+            }
+            let candidate = &input[i..end];
+            if candidate.contains("::") && is_ipv6_body(candidate) {
+                out.push_str(REDACTED_IP_PLACEHOLDER);
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Applies unconditional secret scrubbing and, unless `allow_unredacted_paths_and_ips` is true,
+/// redacts local host paths and IP addresses.
+#[must_use]
+pub fn sanitize_diagnostic_text(input: &str, allow_unredacted_paths_and_ips: bool) -> String {
+    let scrubbed = scrub_secrets(input);
+    if allow_unredacted_paths_and_ips {
+        scrubbed
+    } else {
+        redact_host_paths_and_ips(&scrubbed)
+    }
 }
 
 /// `GET /api/cd/deployments` entry (newest first).
@@ -438,7 +826,7 @@ async fn get_cd_runs(
     headers: HeaderMap,
     Query(q): Query<CdRunsQuery>,
 ) -> Response {
-    let caller = match authorize(&state, &headers, POLICY_CD_RUNS_READ) {
+    let caller = match authorize(&state, &headers, POLICY_CD_RUNS_READ).await {
         Ok(c) => c,
         Err(rej) => return rej.into_response(),
     };
@@ -449,9 +837,27 @@ async fn get_cd_runs(
     let mut runs = state
         .store
         .list_cd_runs(q.ecosystem.as_deref(), q.repo.as_deref(), Some(limit));
-    if !caller.can_read_steps {
-        for run in &mut runs {
+    let allow_unredacted = caller.can_read_unredacted_cd;
+    for run in &mut runs {
+        if !caller.can_read_steps {
             run.steps.clear();
+        } else {
+            for step in &mut run.steps {
+                step.error_summary = step
+                    .error_summary
+                    .take()
+                    .map(|s| sanitize_diagnostic_text(&s, allow_unredacted));
+                if let Some(SkipReasonDto::Other(ref mut reason)) = step.skip_reason {
+                    *reason = sanitize_diagnostic_text(reason, allow_unredacted);
+                }
+            }
+        }
+        if let Some(ref mut failure) = run.failure {
+            failure.reason = sanitize_diagnostic_text(&failure.reason, allow_unredacted);
+            failure.log_excerpt = failure
+                .log_excerpt
+                .take()
+                .map(|s| sanitize_diagnostic_text(&s, allow_unredacted));
         }
     }
     Json(runs).into_response()
@@ -462,7 +868,7 @@ async fn get_deployments(
     headers: HeaderMap,
     Query(q): Query<DeploymentsQuery>,
 ) -> Response {
-    if let Err(rej) = authorize(&state, &headers, POLICY_AB_SLOTS_READ) {
+    if let Err(rej) = authorize(&state, &headers, POLICY_AB_SLOTS_READ).await {
         return rej.into_response();
     }
     let snap = state.store.snapshot();
@@ -487,7 +893,7 @@ async fn get_gate(
     headers: HeaderMap,
     AxPath(id): AxPath<String>,
 ) -> Response {
-    let caller = match authorize(&state, &headers, POLICY_AB_SLOTS_READ) {
+    let caller = match authorize(&state, &headers, POLICY_AB_SLOTS_READ).await {
         Ok(c) => c,
         Err(rej) => return rej.into_response(),
     };
@@ -495,9 +901,19 @@ async fn get_gate(
     match snap.deployment(&id) {
         Some(d) => {
             let mut gate = DeploymentGate::from_record(d, now_epoch_ms());
-            if !caller.can_read_gate_logs {
-                for test in &mut gate.tests {
+            let allow_unredacted = caller.can_read_unredacted_ab;
+            gate.rollback_detail = gate
+                .rollback_detail
+                .take()
+                .map(|s| sanitize_diagnostic_text(&s, allow_unredacted));
+            for test in &mut gate.tests {
+                if !caller.can_read_gate_logs {
                     test.log_excerpt = None;
+                } else {
+                    test.log_excerpt = test
+                        .log_excerpt
+                        .take()
+                        .map(|s| sanitize_diagnostic_text(&s, allow_unredacted));
                 }
             }
             Json(gate).into_response()
@@ -518,7 +934,7 @@ async fn post_rollback(
     AxPath(id): AxPath<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(rej) = authorize(&state, &headers, POLICY_AB_ROLLBACK) {
+    if let Err(rej) = authorize(&state, &headers, POLICY_AB_ROLLBACK).await {
         return rej.into_response();
     }
     let req: AbRollbackRequestDto = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -568,7 +984,7 @@ async fn post_rollback(
 }
 
 async fn get_leases(State(state): State<CdApiState>, headers: HeaderMap) -> Response {
-    if let Err(rej) = authorize(&state, &headers, POLICY_AB_SLOTS_READ) {
+    if let Err(rej) = authorize(&state, &headers, POLICY_AB_SLOTS_READ).await {
         return rej.into_response();
     }
     let snap = state.store.snapshot();
@@ -585,34 +1001,57 @@ async fn get_leases(State(state): State<CdApiState>, headers: HeaderMap) -> Resp
     Json(out).into_response()
 }
 
-/// Converts a broadcast receiver into an SSE stream. A consumer that lags behind the buffer is
-/// dropped (the stream ends) so it reconnects and re-fetches a fresh snapshot.
+/// Converts a broadcast receiver into an SSE stream with unconditional secret scrubbing and
+/// redacted host paths/IPs.
 pub fn cd_event_stream(
     rx: broadcast::Receiver<CdEvent>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    futures_util::stream::unfold(rx, |mut rx| async move {
-        match rx.recv().await {
-            Ok(ev) => {
-                let sse = Event::default().event(ev.event_name()).data(ev.to_json());
-                Some((Ok(sse), rx))
+    cd_event_stream_filtered(rx, false)
+}
+
+/// Converts a broadcast receiver into an SSE stream applying `ab:unredacted.read` visibility.
+pub fn cd_event_stream_filtered(
+    rx: broadcast::Receiver<CdEvent>,
+    allow_unredacted_ab: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+    futures_util::stream::unfold(
+        (rx, allow_unredacted_ab),
+        |(mut rx, allow_unredacted)| async move {
+            match rx.recv().await {
+                Ok(mut ev) => {
+                    match &mut ev {
+                        CdEvent::RolledBack(rb) => {
+                            rb.detail = sanitize_diagnostic_text(&rb.detail, allow_unredacted);
+                        }
+                        CdEvent::Tainted(t) => {
+                            t.reason = sanitize_diagnostic_text(&t.reason, allow_unredacted);
+                        }
+                        CdEvent::ItProgress(_)
+                        | CdEvent::Promoted(_)
+                        | CdEvent::LeaseExpired(_) => {}
+                    }
+                    let sse = Event::default().event(ev.event_name()).data(ev.to_json());
+                    Some((Ok(sse), (rx, allow_unredacted)))
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(
+                        skipped = n,
+                        "Dropping slow /api/cd/events consumer (lagged)"
+                    );
+                    None
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
             }
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                tracing::warn!(
-                    skipped = n,
-                    "Dropping slow /api/cd/events consumer (lagged)"
-                );
-                None
-            }
-            Err(broadcast::error::RecvError::Closed) => None,
-        }
-    })
+        },
+    )
 }
 
 async fn get_events(State(state): State<CdApiState>, headers: HeaderMap) -> Response {
-    if let Err(rej) = authorize(&state, &headers, POLICY_AB_SLOTS_READ) {
-        return rej.into_response();
-    }
-    let stream = cd_event_stream(state.store.subscribe());
+    let caller = match authorize(&state, &headers, POLICY_AB_SLOTS_READ).await {
+        Ok(c) => c,
+        Err(rej) => return rej.into_response(),
+    };
+    let stream = cd_event_stream_filtered(state.store.subscribe(), caller.can_read_unredacted_ab);
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
@@ -1108,7 +1547,7 @@ async fn post_deploy_with_policy_repo(
 }
 
 async fn post_deploy(State(state): State<CdApiState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(rej) = authorize(&state, &headers, POLICY_CD_SERVICE_DEPLOY) {
+    if let Err(rej) = authorize(&state, &headers, POLICY_CD_SERVICE_DEPLOY).await {
         return rej.into_response();
     }
     let req: DeployTriggerRequest = match serde_json::from_slice(&body) {
@@ -1213,7 +1652,7 @@ async fn post_deploy(State(state): State<CdApiState>, headers: HeaderMap, body: 
 }
 
 async fn post_policy_refresh(State(state): State<CdApiState>, headers: HeaderMap) -> Response {
-    if let Err(rej) = authorize(&state, &headers, POLICY_CD_SERVICE_DEPLOY) {
+    if let Err(rej) = authorize(&state, &headers, POLICY_CD_SERVICE_DEPLOY).await {
         return rej.into_response();
     }
     let Some(policy_repo) = state.policy_repo.clone().or_else(|| {
@@ -1314,12 +1753,27 @@ pub async fn spawn_cd_api_with_orchestrator(
         .with_readonly_service_token(config.readonly_api_token.clone())
         .with_proxy_secret(proxy_secret)
         .with_operator_users(&config.operator_users);
+    if let Some(client) = SessionIntrospectionClient::from_config(&config.auth_introspection)
+        .map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Failed to initialize auth introspection mTLS client: {err}"),
+            )
+        })?
+    {
+        state = state.with_auth_introspection(client);
+    }
     if let Some(orch) = orchestrator {
         state = state.with_orchestrator(orch);
     }
+    let sse_client = state.authorizer.introspection_client().cloned();
     let handle = tokio::spawn(async move {
+        let sse_handle = sse_client.map(|client| client.spawn_sse_invalidation_listener());
         if let Err(e) = serve(listener, state).await {
             tracing::error!(error = %e, "CD API listener stopped");
+        }
+        if let Some(h) = sse_handle {
+            h.abort();
         }
     });
     tracing::info!(addr = %local, "mu-cd-controller CD API listening (mu-auth folio + bearer auth)");
@@ -1476,5 +1930,74 @@ mod tests {
             Some(PathBuf::from("/etc/muconde/proxy.secret"))
         );
         assert_eq!(cfg_legacy.operator_users, vec!["carol"]);
+    }
+
+    #[test]
+    fn test_sanitize_diagnostic_text_scrubs_secrets_and_conditionally_redacts_paths_and_ips() {
+        let raw =
+            "deploy failed at /var/lib/mu-cd/slots/b on 192.0.2.42:8446 and [2001:db8::9]:8443 \
+            via file:///srv/muconde/app.yml using https://ops:super-pw@example.invalid/repo \
+            Authorization: Bearer jwt-secret-123 token=ghp_1234567890abcdef1234 \
+            proxy_secret=edge-42 aws=AKIAIOSFODNN7EXAMPLE";
+
+        let redacted = sanitize_diagnostic_text(raw, false);
+        assert!(!redacted.contains("/var/lib/mu-cd/slots/b"));
+        assert!(!redacted.contains("/srv/muconde/app.yml"));
+        assert!(!redacted.contains("192.0.2.42"));
+        assert!(!redacted.contains("2001:db8::9"));
+        assert!(!redacted.contains("super-pw"));
+        assert!(!redacted.contains("jwt-secret-123"));
+        assert!(!redacted.contains("ghp_1234567890abcdef1234"));
+        assert!(!redacted.contains("edge-42"));
+        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(redacted.contains(REDACTED_PATH_PLACEHOLDER));
+        assert!(redacted.contains(REDACTED_IP_PLACEHOLDER));
+        assert!(redacted.contains(REDACTED_PLACEHOLDER));
+
+        // With unredacted grant: local paths and IPs stay visible, secrets remain scrubbed!
+        let unredacted = sanitize_diagnostic_text(raw, true);
+        assert!(unredacted.contains("/var/lib/mu-cd/slots/b"));
+        assert!(unredacted.contains("192.0.2.42:8446"));
+        assert!(unredacted.contains("[2001:db8::9]:8443"));
+        assert!(!unredacted.contains("super-pw"));
+        assert!(!unredacted.contains("jwt-secret-123"));
+        assert!(!unredacted.contains("ghp_1234567890abcdef1234"));
+        assert!(!unredacted.contains("edge-42"));
+        assert!(!unredacted.contains("AKIAIOSFODNN7EXAMPLE"));
+
+        // Benign log lines and version strings must not be falsely redacted.
+        for benign in [
+            "assertion failed: smoke probe returned 503",
+            "Response status code: 409",
+            "LMA1980/mu-cd-controller v0.1.1",
+            "GET /api/cd/runs returned 200",
+        ] {
+            assert_eq!(sanitize_diagnostic_text(benign, false), benign);
+        }
+    }
+
+    #[test]
+    fn test_cd_api_config_auth_introspection_env_precedence() {
+        use std::collections::HashMap;
+
+        let env = HashMap::from([
+            (
+                "MU_CD_CONTROLLER_AUTH_INTROSPECTION_URL",
+                "https://node-a.example.invalid:8443",
+            ),
+            ("MU_CD_CONTROLLER_MTLS_CERT", "/etc/mu-cd/client.crt"),
+            ("MU_CD_CONTROLLER_MTLS_KEY", "/etc/mu-cd/client.key"),
+            ("MU_CD_CONTROLLER_MTLS_CA", "/etc/mu-cd/ca.crt"),
+        ]);
+        let cfg = CdApiConfig::from_env_lookup(&|k| env.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.auth_introspection.is_configured());
+        assert_eq!(
+            cfg.auth_introspection.introspection_url.as_deref(),
+            Some("https://node-a.example.invalid:8443")
+        );
+        assert_eq!(
+            cfg.auth_introspection.mtls_cert_path,
+            Some(PathBuf::from("/etc/mu-cd/client.crt"))
+        );
     }
 }

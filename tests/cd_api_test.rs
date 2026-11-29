@@ -2005,3 +2005,478 @@ async fn test_readonly_token_file_fail_closed_and_spawn_integration() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_cd_runs_and_gate_unredacted_read_gating_and_secret_scrubbing() {
+    use mu_cd_controller::api::{REDACTED_IP_PLACEHOLDER, REDACTED_PATH_PLACEHOLDER};
+    use mu_cd_controller::auth::{ROLE_DIAGNOSTIC_INSPECTOR, ROLE_SUPER_OPERATOR};
+
+    let store = seeded_store();
+    store.record_cd_run(CdRunDto {
+        run_id: "cd-redact-1".into(),
+        ecosystem: CdEcosystem::Cargo,
+        repo: CdRepoId::new("LMA1980", "mu-cd-controller"),
+        ref_name: "refs/heads/main".into(),
+        commit_sha: "444dddd".into(),
+        state: CdRunState::Failed,
+        started_epoch_ms: 500,
+        finished_epoch_ms: Some(590),
+        steps: vec![CdStepDto {
+            step_id: "stage-b".into(),
+            label: "Stage slot B".into(),
+            state: CdRunState::Failed,
+            duration_ms: 90,
+            skip_reason: Some(SkipReasonDto::Other(
+                "host /var/lib/mu-cd/slots/b unreachable at 192.0.2.42:8446 token=ghp_stepsecret999"
+                    .into(),
+            )),
+            error_summary: Some(
+                "failed copying /var/lib/mu-cd/work/bin to 192.0.2.42:8446 Bearer step-jwt-secret"
+                    .into(),
+            ),
+            failed_package: Some("mu-cd-controller".into()),
+            exit_code: Some(1),
+        }],
+        failure: Some(CdRunFailurePinpointDto {
+            step_id: "stage-b".into(),
+            package_name: Some("mu-cd-controller".into()),
+            package_version: Some("0.1.1".into()),
+            reason: "dial tcp 192.0.2.42:8446 failed at /var/lib/mu-cd/work/bin proxy_secret=edge-42"
+                .into(),
+            log_excerpt: Some(
+                "stderr: open /etc/mu-cd/deploy.cfg on [2001:db8::9]:8446 failed (password=hunter2)"
+                    .into(),
+            ),
+        }),
+        registry_package: Some("mu-cd-controller".into()),
+        registry_version: Some("0.1.1".into()),
+        ab_deployment_id: Some("dep-old".into()),
+        artifact_digest: Some("sha256:dep-old".into()),
+    });
+
+    store.deployment_started(start(
+        "dep-redact",
+        "LMA1980/example",
+        vec![("smoke", true)],
+    ));
+    store.apply_it_report(&IntegrationTestReport {
+        deployment_id: "dep-redact".into(),
+        service_name: "example".into(),
+        artifact_sha256: "sha256:dep-redact".into(),
+        executed_tests: vec!["smoke".into()],
+        failed_tests: vec!["smoke".into()],
+        passed: false,
+        duration_ms: 55,
+        log_excerpt: Some(
+            "smoke probe to 192.0.2.99:8446 failed reading /srv/muconde/slots/b/bin with Bearer gate-secret-tok"
+                .into(),
+        ),
+    });
+    store.deployment_rolled_back(
+        "dep-redact",
+        Slot::A,
+        RollbackReason::CriticalTestFailed,
+        "rolled back /srv/muconde/slots/b on 192.0.2.99 (token=rb-secret-77)",
+    );
+
+    let state =
+        CdApiState::new(store, Some(TOKEN.into())).with_proxy_secret(Some("edge-secret".into()));
+    let now = mu_cd_controller::cd_state::now_epoch_ms();
+    state
+        .authorizer
+        .bind_operator("alice", 1, &[ROLE_MEMBER], &[], false, now)
+        .unwrap();
+    state
+        .authorizer
+        .bind_operator(
+            "bob",
+            1,
+            &[ROLE_GATE_INSPECTOR],
+            &[ROLE_GATE_INSPECTOR],
+            false,
+            now,
+        )
+        .unwrap();
+    state
+        .authorizer
+        .bind_operator(
+            "diag",
+            1,
+            &[ROLE_DIAGNOSTIC_INSPECTOR],
+            &[ROLE_DIAGNOSTIC_INSPECTOR],
+            true,
+            now,
+        )
+        .unwrap();
+    state
+        .authorizer
+        .bind_operator(
+            "superop",
+            1,
+            &[ROLE_MEMBER, ROLE_SUPER_OPERATOR],
+            &[ROLE_SUPER_OPERATOR],
+            true,
+            now,
+        )
+        .unwrap();
+    let app = router(state);
+
+    // 1. Baseline member (even with accompanying service Bearer): paths, IPs, and secrets are all scrubbed/redacted.
+    let (s, _, runs_body) = get_with_headers(
+        app.clone(),
+        "/api/cd/runs?limit=1",
+        Some(&bearer()),
+        &[
+            ("x-proxy-secret", "edge-secret"),
+            ("x-forwarded-user", "alice"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let runs_text = String::from_utf8_lossy(&runs_body);
+    assert!(!runs_text.contains("/var/lib/mu-cd"));
+    assert!(!runs_text.contains("/etc/mu-cd/deploy.cfg"));
+    assert!(!runs_text.contains("192.0.2.42"));
+    assert!(!runs_text.contains("2001:db8::9"));
+    assert!(!runs_text.contains("ghp_stepsecret999"));
+    assert!(!runs_text.contains("step-jwt-secret"));
+    assert!(!runs_text.contains("edge-42"));
+    assert!(!runs_text.contains("hunter2"));
+    assert!(runs_text.contains(REDACTED_PATH_PLACEHOLDER));
+    assert!(runs_text.contains(REDACTED_IP_PLACEHOLDER));
+
+    // Dual-header proxy user alice cannot invoke cd:service.deploy despite accompanying full service Bearer.
+    let (s, _, _) = post_json(
+        app.clone(),
+        "/api/cd/deploy",
+        Some(&bearer()),
+        &[
+            ("x-proxy-secret", "edge-secret"),
+            ("x-forwarded-user", "alice"),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // 2. Gate-inspector (ab:gate.logs.read, NO ab:unredacted.read): sees log_excerpt with paths/IPs redacted + secrets scrubbed.
+    let (s, _, gate_body) = get_with_headers(
+        app.clone(),
+        "/api/cd/deployments/dep-redact/gate",
+        Some(&bearer()),
+        &[
+            ("x-proxy-secret", "edge-secret"),
+            ("x-forwarded-user", "bob"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let gate_bob: DeploymentGate = serde_json::from_slice(&gate_body).unwrap();
+    let bob_excerpt = gate_bob.tests[0].log_excerpt.as_deref().unwrap();
+    assert!(!bob_excerpt.contains("192.0.2.99"));
+    assert!(!bob_excerpt.contains("/srv/muconde"));
+    assert!(!bob_excerpt.contains("gate-secret-tok"));
+    assert!(bob_excerpt.contains(REDACTED_IP_PLACEHOLDER));
+    assert!(bob_excerpt.contains(REDACTED_PATH_PLACEHOLDER));
+    let bob_rb = gate_bob.rollback_detail.as_deref().unwrap();
+    assert!(!bob_rb.contains("192.0.2.99"));
+    assert!(!bob_rb.contains("/srv/muconde"));
+    assert!(!bob_rb.contains("rb-secret-77"));
+
+    // 3. Diagnostic-inspector (cd:unredacted.read + ab:unredacted.read) sees unredacted paths/IPs while secrets stay scrubbed!
+    for user in ["diag", "superop"] {
+        let (s, _, runs_body) = get_with_headers(
+            app.clone(),
+            "/api/cd/runs?limit=1",
+            Some(&bearer()),
+            &[
+                ("x-proxy-secret", "edge-secret"),
+                ("x-forwarded-user", user),
+            ],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let unredacted_runs = String::from_utf8_lossy(&runs_body);
+        assert!(
+            unredacted_runs.contains("/var/lib/mu-cd/work/bin"),
+            "{user}"
+        );
+        assert!(unredacted_runs.contains("192.0.2.42:8446"), "{user}");
+        assert!(unredacted_runs.contains("[2001:db8::9]:8446"), "{user}");
+        assert!(!unredacted_runs.contains("ghp_stepsecret999"), "{user}");
+        assert!(!unredacted_runs.contains("step-jwt-secret"), "{user}");
+        assert!(!unredacted_runs.contains("edge-42"), "{user}");
+        assert!(!unredacted_runs.contains("hunter2"), "{user}");
+
+        let (s, _, gate_body) = get_with_headers(
+            app.clone(),
+            "/api/cd/deployments/dep-redact/gate",
+            Some(&bearer()),
+            &[
+                ("x-proxy-secret", "edge-secret"),
+                ("x-forwarded-user", user),
+            ],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let gate_unredacted: DeploymentGate = serde_json::from_slice(&gate_body).unwrap();
+        let excerpt = gate_unredacted.tests[0].log_excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("192.0.2.99:8446"), "{user}");
+        assert!(excerpt.contains("/srv/muconde/slots/b/bin"), "{user}");
+        assert!(!excerpt.contains("gate-secret-tok"), "{user}");
+        let rb = gate_unredacted.rollback_detail.as_deref().unwrap();
+        assert!(rb.contains("/srv/muconde/slots/b"), "{user}");
+        assert!(rb.contains("192.0.2.99"), "{user}");
+        assert!(!rb.contains("rb-secret-77"), "{user}");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_live_mtls_introspection_and_sse_invalidation_end_to_end() {
+    use axum::extract::Path as AxPath;
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use mu_auth::{SessionIntrospectionResponse, SessionInvalidationEvent};
+    use mu_cd_controller::auth::{
+        SessionIntrospectionClient, POLICY_AB_GATE_LOGS_READ, POLICY_AB_SLOTS_READ,
+        POLICY_AB_UNREDACTED_READ, POLICY_CD_RUNS_READ, POLICY_CD_STEPS_READ,
+        POLICY_CD_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
+    };
+    use mu_cd_controller::tls::TlsConfig;
+    use std::collections::{BTreeSet, HashMap};
+    use std::convert::Infallible;
+    use std::sync::RwLock;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::broadcast;
+    use tokio_rustls::TlsAcceptor;
+
+    TlsConfig::ensure_crypto_provider();
+
+    let mut ca_params = rcgen::CertificateParams::new(vec!["Test Step CA".into()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let srv_params = rcgen::CertificateParams::new(vec!["node-a.example.invalid".into()]).unwrap();
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let cli_params = rcgen::CertificateParams::new(vec!["mu-cd-controller".into()]).unwrap();
+    let cli_key = rcgen::KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.add(ca_cert.der().clone()).unwrap();
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
+        .build()
+        .unwrap();
+    let server_cfg = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(
+            vec![srv_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                srv_key.serialize_der(),
+            )),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let now = mu_cd_controller::cd_state::now_epoch_ms();
+    let sessions: Arc<RwLock<HashMap<String, SessionIntrospectionResponse>>> =
+        Arc::new(RwLock::new(HashMap::from([(
+            "carol".to_string(),
+            SessionIntrospectionResponse {
+                principal: "carol".into(),
+                active_roles: BTreeSet::from(["super-operator".into()]),
+                active_policies: BTreeSet::from([
+                    POLICY_CD_RUNS_READ.into(),
+                    POLICY_CD_STEPS_READ.into(),
+                    POLICY_AB_SLOTS_READ.into(),
+                    POLICY_AB_GATE_LOGS_READ.into(),
+                    POLICY_SYSTEM_UNREDACTED_READ.into(),
+                ]),
+                issued_at_ms: now.saturating_sub(1_000),
+                expires_at_ms: Some(now + 120_000),
+                revoked: false,
+            },
+        )])));
+    let (inv_tx, _) = broadcast::channel::<SessionInvalidationEvent>(16);
+
+    let sessions_route = sessions.clone();
+    let tx_route = inv_tx.clone();
+    let auth_app = Router::new()
+        .route(
+            "/internal/auth/v1/sessions/{login}",
+            get(move |AxPath(login): AxPath<String>| {
+                let map = sessions_route.clone();
+                async move {
+                    let key = login.to_ascii_lowercase();
+                    match map.read().unwrap().get(&key).cloned() {
+                        Some(s) => (StatusCode::OK, axum::Json(s)).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/internal/auth/v1/events",
+            get(move || {
+                let rx = tx_route.subscribe();
+                async move {
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                let data = serde_json::to_string(&ev).unwrap();
+                                let sse = Event::default().event("session_invalidated").data(data);
+                                Some((Ok::<Event, Infallible>(sse), rx))
+                            }
+                            Err(_) => None,
+                        }
+                    });
+                    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+                }
+            }),
+        );
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_handle = tokio::spawn(async move {
+        let _ = axum::serve(backend_listener, auth_app).await;
+    });
+
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let mtls_handle = tokio::spawn(async move {
+        while let Ok((tcp, _)) = mtls_listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acc.accept(tcp).await else {
+                    return;
+                };
+                if let Ok(mut backend) = tokio::net::TcpStream::connect(backend_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut tls_stream, &mut backend).await;
+                }
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+
+    let tls_cfg =
+        TlsConfig::from_pem_strings(ca_cert.pem(), cli_cert.pem(), cli_key.serialize_pem());
+    let introspection = SessionIntrospectionClient::with_options(
+        format!("https://node-a.example.invalid:{}", mtls_addr.port()),
+        &tls_cfg,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        Some(mtls_addr),
+    )
+    .unwrap();
+    let sse_handle = introspection.spawn_sse_invalidation_listener();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let store = seeded_store();
+    store.record_cd_run(CdRunDto {
+        run_id: "cd-live-mtls".into(),
+        ecosystem: CdEcosystem::Cargo,
+        repo: CdRepoId::new("LMA1980", "mu-cd-controller"),
+        ref_name: "refs/heads/main".into(),
+        commit_sha: "555eeee".into(),
+        state: CdRunState::Failed,
+        started_epoch_ms: 600,
+        finished_epoch_ms: Some(650),
+        steps: vec![CdStepDto {
+            step_id: "deploy".into(),
+            label: "Deploy".into(),
+            state: CdRunState::Failed,
+            duration_ms: 50,
+            error_summary: Some("host 192.0.2.55 path /srv/app/bin Bearer hidden-tok".into()),
+            ..Default::default()
+        }],
+        failure: None,
+        registry_package: None,
+        registry_version: None,
+        ab_deployment_id: None,
+        artifact_digest: None,
+    });
+
+    let state = CdApiState::new(store, Some(TOKEN.into()))
+        .with_proxy_secret(Some("edge-secret".into()))
+        .with_auth_introspection(introspection);
+    let app = router(state);
+
+    // Carol holds system:unredacted.read via live mTLS introspection -> sees paths/IPs despite accompanying service Bearer.
+    let (s, _, body) = get_with_headers(
+        app.clone(),
+        "/api/cd/runs?limit=1",
+        Some(&bearer()),
+        &[
+            ("x-proxy-secret", "edge-secret"),
+            ("x-forwarded-user", "carol"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("192.0.2.55"));
+    assert!(text.contains("/srv/app/bin"));
+    assert!(!text.contains("hidden-tok"));
+
+    // Ensure policy constants are publicly exported and aligned.
+    assert_eq!(POLICY_CD_UNREDACTED_READ, "cd:unredacted.read");
+    assert_eq!(POLICY_AB_UNREDACTED_READ, "ab:unredacted.read");
+    assert_eq!(POLICY_SYSTEM_UNREDACTED_READ, "system:unredacted.read");
+
+    // Invalidate carol via SSE and drop privileges down to baseline member -> paths/IPs now redacted!
+    {
+        let mut map = sessions.write().unwrap();
+        let entry = map.get_mut("carol").unwrap();
+        entry.active_roles = BTreeSet::from(["member".into()]);
+        entry.active_policies = BTreeSet::from([
+            POLICY_CD_RUNS_READ.into(),
+            POLICY_CD_STEPS_READ.into(),
+            POLICY_AB_SLOTS_READ.into(),
+        ]);
+    }
+    inv_tx
+        .send(SessionInvalidationEvent {
+            login: "carol".into(),
+            reason: "role_downgraded".into(),
+            effective_at_ms: now,
+        })
+        .unwrap();
+
+    let mut downgraded = false;
+    for _ in 0..40 {
+        let (s, _, body) = get_with_headers(
+            app.clone(),
+            "/api/cd/runs?limit=1",
+            Some(&bearer()),
+            &[
+                ("x-proxy-secret", "edge-secret"),
+                ("x-forwarded-user", "carol"),
+            ],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body);
+        if !text.contains("192.0.2.55") && !text.contains("/srv/app/bin") {
+            downgraded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        downgraded,
+        "SSE invalidation must refresh carol's downgraded policies"
+    );
+
+    sse_handle.abort();
+    mtls_handle.abort();
+    backend_handle.abort();
+}
