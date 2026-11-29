@@ -20,10 +20,13 @@ pub mod tls;
 // Re-exports of common primary types for ergonomic library use
 pub use api::{CdApiConfig, CdApiState, DeploymentGate, DeploymentSummary};
 pub use auth::{
-    constant_time_str_eq, default_authority, load_secret_file, AuthRejection, AuthorizedCaller,
-    BoundOperatorSession, CdAuthorizer, POLICY_AB_GATE_LOGS_READ, POLICY_AB_ROLLBACK,
-    POLICY_AB_SLOTS_READ, POLICY_CD_RUNS_READ, POLICY_CD_SERVICE_DEPLOY, POLICY_CD_STEPS_READ,
-    ROLE_AB_EMERGENCY, ROLE_GATE_INSPECTOR, ROLE_MEMBER, ROLE_PLATFORM_ADMIN,
+    constant_time_str_eq, default_authority, load_secret_file, AuthIntrospectionConfig,
+    AuthRejection, AuthorizedCaller, BoundOperatorSession, CdAuthorizer,
+    SessionIntrospectionClient, POLICY_AB_GATE_LOGS_READ, POLICY_AB_ROLLBACK, POLICY_AB_SLOTS_READ,
+    POLICY_AB_UNREDACTED_READ, POLICY_CD_RUNS_READ, POLICY_CD_SERVICE_DEPLOY, POLICY_CD_STEPS_READ,
+    POLICY_CD_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ, ROLE_AB_EMERGENCY,
+    ROLE_DIAGNOSTIC_INSPECTOR, ROLE_GATE_INSPECTOR, ROLE_MEMBER, ROLE_PLATFORM_ADMIN,
+    ROLE_SUPER_OPERATOR,
 };
 pub use cd_state::{
     AbRollbackRequestDto, AbRollbackResponseDto, CdEcosystem, CdEvent, CdRepoId, CdRunDto,

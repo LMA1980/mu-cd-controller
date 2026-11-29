@@ -12,7 +12,7 @@ use tokio_rustls::TlsConnector;
 use crate::error::TlsError;
 
 /// Configuration for mTLS client connections to ActionRunner-controller, MuRegist, and MuConDe-agent.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsConfig {
     pub ca_cert_path: Option<PathBuf>,
     pub client_cert_path: Option<PathBuf>,
@@ -203,8 +203,8 @@ impl TlsConfig {
         Ok(TlsConnector::from(Arc::new(config)))
     }
 
-    /// Builds a configured `reqwest::Client` with mTLS and custom CA support.
-    pub fn build_reqwest_client(&self) -> Result<reqwest::Client, TlsError> {
+    /// Builds a configured `reqwest::ClientBuilder` with mTLS and custom CA support.
+    pub fn build_reqwest_client_builder(&self) -> Result<reqwest::ClientBuilder, TlsError> {
         let mut builder = reqwest::Client::builder();
 
         // Add root CA certificates if provided
@@ -222,11 +222,31 @@ impl TlsConfig {
         // Add client identity (cert + key) if provided
         let client_pem = match (&self.client_cert_pem, &self.client_key_pem) {
             (Some(cert), Some(key)) => Some(format!("{cert}\n{key}")),
-            _ => match (&self.client_cert_path, &self.client_key_path) {
+            (Some(_), None) => {
+                return Err(TlsError::InvalidPrivateKey(
+                    "Client certificate PEM configured without a private key".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(TlsError::InvalidCertificate(
+                    "Client private key PEM configured without a certificate".into(),
+                ));
+            }
+            (None, None) => match (&self.client_cert_path, &self.client_key_path) {
                 (Some(cert_path), Some(key_path)) => {
                     let cert = std::fs::read_to_string(cert_path)?;
                     let key = std::fs::read_to_string(key_path)?;
                     Some(format!("{cert}\n{key}"))
+                }
+                (Some(_), None) => {
+                    return Err(TlsError::InvalidPrivateKey(
+                        "Client certificate configured without a private key".into(),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(TlsError::InvalidCertificate(
+                        "Client private key configured without a certificate".into(),
+                    ));
                 }
                 _ => None,
             },
@@ -239,7 +259,12 @@ impl TlsConfig {
             builder = builder.identity(identity);
         }
 
-        builder.build().map_err(|e| {
+        Ok(builder)
+    }
+
+    /// Builds a configured `reqwest::Client` with mTLS and custom CA support.
+    pub fn build_reqwest_client(&self) -> Result<reqwest::Client, TlsError> {
+        self.build_reqwest_client_builder()?.build().map_err(|e| {
             TlsError::InvalidCertificate(format!("Failed to build reqwest client: {e}"))
         })
     }

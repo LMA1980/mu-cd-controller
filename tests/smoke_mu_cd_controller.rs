@@ -658,6 +658,7 @@ async fn smoke_cd_controller_health_deployments_and_sse() {
         readonly_api_token: Some(loaded_ro_token.clone()),
         proxy_secret_file: None,
         operator_users: Vec::new(),
+        ..Default::default()
     };
     let (addr, server_handle) = spawn_cd_api(&api_cfg, store.clone())
         .await

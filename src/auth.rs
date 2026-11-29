@@ -1,8 +1,11 @@
-//! Authorization adapter bridging edge proxy / service tokens with `mu-auth` policy folios.
+//! Authorization adapter bridging edge proxy / service tokens with `mu-auth` policy folios
+//! and live `step-ca` mTLS session introspection + SSE invalidation from `mu-ci-controller`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,10 +13,17 @@ use axum::Json;
 use mu_auth::{
     canonical_super_operator_folios, AuthAuthority, FolioCatalog, FolioError, FolioId, Principal,
     RoleActivation, RoleCatalog, RoleFolioIndex, RoleId, RoleLease, RoleLeases, RoleSpec,
-    StepUpRequirement, SubsystemId, SUPER_OPERATOR_ROLE_ID,
+    SessionEvaluation, SessionIntrospectionResponse, SessionInvalidationEvent, StepUpRequirement,
+    SubsystemId, SUPER_OPERATOR_ROLE_ID,
+};
+pub use mu_auth::{
+    POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
+
+use crate::error::TlsError;
+use crate::tls::TlsConfig;
 
 /// Canonical policy identifier required to read ecosystem-agnostic CD runs (`GET /api/cd/runs`).
 pub const POLICY_CD_RUNS_READ: &str = "cd:runs.read";
@@ -37,8 +47,17 @@ pub const ROLE_GATE_INSPECTOR: &str = "gate-inspector";
 pub const ROLE_AB_EMERGENCY: &str = "ab-emergency";
 /// Time-bounded platform admin role with full CD/A|B read + emergency rollback visibility.
 pub const ROLE_PLATFORM_ADMIN: &str = "platform-admin";
+/// Time-bounded Passkey-gated diagnostic inspector unlocking unredacted CD & A/B logs/paths.
+pub const ROLE_DIAGNOSTIC_INSPECTOR: &str = "diagnostic-inspector";
 /// Passkey-gated renewable all-access role (2m idle, 15m hard, single +15m last-2m renewal).
 pub const ROLE_SUPER_OPERATOR: &str = SUPER_OPERATOR_ROLE_ID;
+
+/// Default TTL for cached mTLS session introspection lookups (bounded further by lease expiry).
+pub const DEFAULT_INTROSPECTION_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Default HTTP timeout for mTLS introspection requests.
+pub const DEFAULT_INTROSPECTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default reconnect delay for the mTLS SSE session-invalidation listener.
+pub const DEFAULT_SSE_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 const HEADER_PROXY_SECRET: &str = "x-proxy-secret";
 const HEADER_FORWARDED_USER: &str = "x-forwarded-user";
@@ -132,6 +151,14 @@ pub fn default_authority() -> AuthAuthority {
             300,
         )
         .expect("valid timed platform-admin role"),
+        RoleSpec::timed(
+            role_id(ROLE_DIAGNOSTIC_INSPECTOR),
+            Some("Diagnostic Inspector"),
+            "Time-bounded Passkey-gated unredacted CD and A/B diagnostic log inspection",
+            900,
+            300,
+        )
+        .expect("valid timed diagnostic-inspector role"),
         RoleSpec::super_operator(),
     ])
     .expect("canonical controller roles must validate");
@@ -185,6 +212,20 @@ pub fn default_authority() -> AuthAuthority {
         .expect("platform-admin folios must validate");
     index
         .set_role_folios(
+            role_id(ROLE_DIAGNOSTIC_INSPECTOR),
+            BTreeSet::from([
+                folio_id("folio:cd:read"),
+                folio_id("folio:ab:read"),
+                folio_id("folio:ab:gate-logs"),
+                folio_id("folio:cd:unredacted"),
+                folio_id("folio:ab:unredacted"),
+            ]),
+            &folio_catalog,
+            &role_catalog,
+        )
+        .expect("diagnostic-inspector folios must validate");
+    index
+        .set_role_folios(
             role_id(ROLE_SUPER_OPERATOR),
             BTreeSet::from(canonical_super_operator_folios()),
             &folio_catalog,
@@ -218,6 +259,10 @@ pub struct AuthorizedCaller {
     pub can_read_gate_logs: bool,
     /// `true` when the caller holds `"ab:rollback"`.
     pub can_rollback: bool,
+    /// `true` when the caller holds `"cd:unredacted.read"` or `"system:unredacted.read"`.
+    pub can_read_unredacted_cd: bool,
+    /// `true` when the caller holds `"ab:unredacted.read"` or `"system:unredacted.read"`.
+    pub can_read_unredacted_ab: bool,
 }
 
 /// Fail-closed authorization denial converted into `401 Unauthorized` or `403 Forbidden`.
@@ -287,6 +332,582 @@ fn is_full_service_policy(policy: &str) -> bool {
     is_readonly_service_policy(policy) || policy == POLICY_CD_SERVICE_DEPLOY
 }
 
+fn normalize_introspection_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .strip_suffix("/internal/auth/v1/sessions")
+        .or_else(|| trimmed.strip_suffix("/internal/auth/v1/events"))
+        .or_else(|| trimmed.strip_suffix("/internal/auth/v1"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+/// Configuration for `mu-ci-controller` `step-ca` mTLS session introspection and SSE invalidation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthIntrospectionConfig {
+    /// Base URL of `mu-ci-controller` serving `/internal/auth/v1/sessions/{login}` and `/internal/auth/v1/events`.
+    pub introspection_url: Option<String>,
+    /// Client mTLS certificate PEM path (`MU_CD_CONTROLLER_MTLS_CERT` / `MU_AUTH_MTLS_CERT`).
+    pub mtls_cert_path: Option<PathBuf>,
+    /// Client mTLS private key PEM path (`MU_CD_CONTROLLER_MTLS_KEY` / `MU_AUTH_MTLS_KEY`).
+    pub mtls_key_path: Option<PathBuf>,
+    /// Root CA certificate PEM path (`MU_CD_CONTROLLER_MTLS_CA` / `MU_AUTH_MTLS_CA`).
+    pub mtls_ca_path: Option<PathBuf>,
+    /// Maximum cache TTL for introspected session responses (clamped by `expires_at_ms`).
+    pub cache_ttl: Duration,
+    /// Per-request HTTP timeout for session introspection queries.
+    pub request_timeout: Duration,
+}
+
+impl Default for AuthIntrospectionConfig {
+    fn default() -> Self {
+        Self {
+            introspection_url: None,
+            mtls_cert_path: None,
+            mtls_key_path: None,
+            mtls_ca_path: None,
+            cache_ttl: DEFAULT_INTROSPECTION_CACHE_TTL,
+            request_timeout: DEFAULT_INTROSPECTION_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+impl AuthIntrospectionConfig {
+    /// Reads mTLS introspection configuration from process environment variables.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_lookup(&|key| std::env::var(key).ok())
+    }
+
+    /// Pure parser reading mTLS introspection settings via caller-supplied environment lookup.
+    #[must_use]
+    pub fn from_env_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let introspection_url = crate::first_non_empty_var(
+            lookup,
+            &[
+                "MU_CD_CONTROLLER_AUTH_INTROSPECTION_URL",
+                "MU_AUTH_INTROSPECTION_URL",
+                "MU_CD_AUTH_INTROSPECTION_URL",
+                "MUCONDE_AUTH_INTROSPECTION_URL",
+            ],
+        )
+        .and_then(|raw| normalize_introspection_base_url(&raw));
+
+        let mtls_cert_path = crate::first_non_empty_var(
+            lookup,
+            &[
+                "MU_CD_CONTROLLER_MTLS_CERT",
+                "MU_AUTH_MTLS_CERT",
+                "MU_CD_CONTROLLER_TLS_CLIENT_CERT",
+                "MU_CD_TLS_CLIENT_CERT",
+                "MUCONDE_TLS_CLIENT_CERT",
+                "TLS_CLIENT_CERT",
+            ],
+        )
+        .map(PathBuf::from);
+
+        let mtls_key_path = crate::first_non_empty_var(
+            lookup,
+            &[
+                "MU_CD_CONTROLLER_MTLS_KEY",
+                "MU_AUTH_MTLS_KEY",
+                "MU_CD_CONTROLLER_TLS_CLIENT_KEY",
+                "MU_CD_TLS_CLIENT_KEY",
+                "MUCONDE_TLS_CLIENT_KEY",
+                "TLS_CLIENT_KEY",
+            ],
+        )
+        .map(PathBuf::from);
+
+        let mtls_ca_path = crate::first_non_empty_var(
+            lookup,
+            &[
+                "MU_CD_CONTROLLER_MTLS_CA",
+                "MU_AUTH_MTLS_CA",
+                "MU_CD_CONTROLLER_TLS_CA_CERT",
+                "MU_CD_TLS_CA_CERT",
+                "MUCONDE_TLS_CA_CERT",
+                "TLS_CA_CERT",
+            ],
+        )
+        .map(PathBuf::from);
+
+        Self {
+            introspection_url,
+            mtls_cert_path,
+            mtls_key_path,
+            mtls_ca_path,
+            ..Default::default()
+        }
+    }
+
+    /// Returns `true` when an introspection URL is configured.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.introspection_url.is_some()
+    }
+
+    /// Returns the [`TlsConfig`] assembled from configured mTLS certificate paths.
+    #[must_use]
+    pub fn tls_config(&self) -> TlsConfig {
+        TlsConfig {
+            ca_cert_path: self.mtls_ca_path.clone(),
+            client_cert_path: self.mtls_cert_path.clone(),
+            client_key_path: self.mtls_key_path.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedIntrospection {
+    response: SessionIntrospectionResponse,
+    cache_until_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct IntrospectionCacheState {
+    global_gen: u64,
+    user_gens: HashMap<String, u64>,
+    entries: HashMap<String, CachedIntrospection>,
+}
+
+impl IntrospectionCacheState {
+    fn generation_for(&self, key: &str) -> (u64, u64) {
+        (
+            self.global_gen,
+            self.user_gens.get(key).copied().unwrap_or(0),
+        )
+    }
+
+    fn invalidate(&mut self, key: &str) {
+        self.entries.remove(key);
+        let entry = self.user_gens.entry(key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+        self.global_gen = self.global_gen.saturating_add(1);
+    }
+}
+
+#[derive(Debug)]
+struct SessionIntrospectionInner {
+    base_url: String,
+    http: reqwest::Client,
+    cache_ttl: Duration,
+    request_timeout: Duration,
+    sse_reconnect_delay: Duration,
+    cache: RwLock<IntrospectionCacheState>,
+    fetch_count: AtomicU64,
+}
+
+/// Asynchronous `step-ca` mTLS client querying `mu-ci-controller`'s `/internal/auth/v1/sessions/{login}`
+/// endpoint with an SSE-invalidated local cache (`/internal/auth/v1/events`).
+#[derive(Clone, Debug)]
+pub struct SessionIntrospectionClient {
+    inner: Arc<SessionIntrospectionInner>,
+}
+
+impl SessionIntrospectionClient {
+    /// Builds a [`SessionIntrospectionClient`] from [`AuthIntrospectionConfig`], returning `Ok(None)`
+    /// when `introspection_url` is unset.
+    pub fn from_config(cfg: &AuthIntrospectionConfig) -> Result<Option<Self>, TlsError> {
+        let Some(ref url) = cfg.introspection_url else {
+            return Ok(None);
+        };
+        let tls = cfg.tls_config();
+        let client = Self::build_with_options(
+            url,
+            &tls,
+            cfg.cache_ttl,
+            cfg.request_timeout,
+            DEFAULT_SSE_RECONNECT_DELAY,
+        )?;
+        Ok(Some(client))
+    }
+
+    /// Constructs a [`SessionIntrospectionClient`] with explicit `base_url` and [`TlsConfig`].
+    pub fn new(base_url: impl Into<String>, tls: &TlsConfig) -> Result<Self, TlsError> {
+        Self::build_with_options(
+            base_url,
+            tls,
+            DEFAULT_INTROSPECTION_CACHE_TTL,
+            DEFAULT_INTROSPECTION_REQUEST_TIMEOUT,
+            DEFAULT_SSE_RECONNECT_DELAY,
+        )
+    }
+
+    fn build_with_options(
+        base_url: impl Into<String>,
+        tls: &TlsConfig,
+        cache_ttl: Duration,
+        request_timeout: Duration,
+        sse_reconnect_delay: Duration,
+    ) -> Result<Self, TlsError> {
+        let http = tls.build_reqwest_client_builder()?.build().map_err(|e| {
+            TlsError::InvalidCertificate(format!("Failed to build mTLS client: {e}"))
+        })?;
+        Self::with_client(
+            base_url,
+            http,
+            cache_ttl,
+            request_timeout,
+            sse_reconnect_delay,
+        )
+    }
+
+    /// Constructs a [`SessionIntrospectionClient`] using a caller-supplied [`reqwest::Client`].
+    pub fn with_client(
+        base_url: impl Into<String>,
+        http: reqwest::Client,
+        cache_ttl: Duration,
+        request_timeout: Duration,
+        sse_reconnect_delay: Duration,
+    ) -> Result<Self, TlsError> {
+        let raw = base_url.into();
+        let normalized = normalize_introspection_base_url(&raw).ok_or_else(|| {
+            TlsError::InvalidCertificate("Auth introspection URL must not be empty".into())
+        })?;
+        Ok(Self {
+            inner: Arc::new(SessionIntrospectionInner {
+                base_url: normalized,
+                http,
+                cache_ttl,
+                request_timeout,
+                sse_reconnect_delay,
+                cache: RwLock::new(IntrospectionCacheState::default()),
+                fetch_count: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    /// Normalized introspection base URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.inner.base_url
+    }
+
+    /// Endpoint URL queried for `login`: `{base_url}/internal/auth/v1/sessions/{login}`.
+    #[must_use]
+    pub fn session_url(&self, login: &str) -> String {
+        format!("{}/internal/auth/v1/sessions/{login}", self.inner.base_url)
+    }
+
+    /// Endpoint URL queried for SSE invalidation events: `{base_url}/internal/auth/v1/events`.
+    #[must_use]
+    pub fn events_url(&self) -> String {
+        format!("{}/internal/auth/v1/events", self.inner.base_url)
+    }
+
+    /// Number of remote HTTP introspection queries issued by this client (diagnostics/tests).
+    #[must_use]
+    pub fn fetch_count(&self) -> u64 {
+        self.inner.fetch_count.load(Ordering::Relaxed)
+    }
+
+    /// Number of currently cached session entries.
+    #[must_use]
+    pub fn cached_len(&self) -> usize {
+        self.inner
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    /// Evicts a single login from the local introspection cache.
+    pub fn invalidate_login(&self, login: &str) {
+        let key = login.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.inner
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate(&key);
+        }
+    }
+
+    /// Clears all cached introspection entries (e.g. on SSE stream disconnect).
+    pub fn clear_cache(&self) {
+        self.inner
+            .cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
+    }
+
+    /// Applies an incoming [`SessionInvalidationEvent`] immediately to the local cache.
+    pub fn apply_invalidation_event(&self, event: &SessionInvalidationEvent) {
+        let trimmed = event.login.trim();
+        if trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+            self.clear_cache();
+        } else {
+            self.invalidate_login(trimmed);
+        }
+    }
+
+    /// Resolves `login` from the SSE-invalidated cache or queries `GET /internal/auth/v1/sessions/{login}`.
+    ///
+    /// Fails closed (`403 Forbidden`) whenever the session is missing, expired, revoked, mismatched,
+    /// or the introspection endpoint is unreachable.
+    pub async fn lookup_or_fetch(
+        &self,
+        login: &str,
+        now_ms: u64,
+    ) -> Result<SessionIntrospectionResponse, AuthRejection> {
+        let Some(valid_login) = validate_github_login(login) else {
+            return Err(AuthRejection::unauthorized(
+                "invalid X-Forwarded-User login",
+            ));
+        };
+        let key = valid_login.to_ascii_lowercase();
+
+        let gen_before = {
+            let guard = self.inner.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.entries.get(&key) {
+                if now_ms < cached.cache_until_ms && cached.response.is_valid_at(now_ms) {
+                    return Ok(cached.response.clone());
+                }
+            }
+            guard.generation_for(&key)
+        };
+
+        self.inner.fetch_count.fetch_add(1, Ordering::Relaxed);
+        let url = self.session_url(&valid_login);
+        let response = self
+            .inner
+            .http
+            .get(&url)
+            .timeout(self.inner.request_timeout)
+            .send()
+            .await
+            .map_err(|err| {
+                self.invalidate_login(&key);
+                AuthRejection::forbidden(
+                    "authorization_denied",
+                    format!("session introspection request failed: {err}"),
+                )
+            })?;
+
+        if !response.status().is_success() {
+            self.invalidate_login(&key);
+            return Err(AuthRejection::forbidden(
+                "authorization_denied",
+                format!(
+                    "session introspection rejected operator '{valid_login}' with status {}",
+                    response.status().as_u16()
+                ),
+            ));
+        }
+
+        let parsed: SessionIntrospectionResponse = response.json().await.map_err(|err| {
+            self.invalidate_login(&key);
+            AuthRejection::forbidden(
+                "authorization_denied",
+                format!("invalid session introspection payload: {err}"),
+            )
+        })?;
+
+        if !parsed.principal.trim().eq_ignore_ascii_case(&valid_login) {
+            self.invalidate_login(&key);
+            return Err(AuthRejection::forbidden(
+                "authorization_denied",
+                "session introspection principal mismatch",
+            ));
+        }
+
+        if !parsed.is_valid_at(now_ms) {
+            self.invalidate_login(&key);
+            return Err(AuthRejection::forbidden(
+                "session_expired_or_revoked",
+                format!("operator '{valid_login}' session is expired or revoked"),
+            ));
+        }
+
+        let ttl_ms = u64::try_from(self.inner.cache_ttl.as_millis()).unwrap_or(u64::MAX);
+        let cache_until_ms = now_ms
+            .saturating_add(ttl_ms)
+            .min(parsed.expires_at_ms.unwrap_or(u64::MAX));
+
+        {
+            let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.generation_for(&key) != gen_before {
+                guard.invalidate(&key);
+                return Err(AuthRejection::forbidden(
+                    "session_invalidated",
+                    format!("operator '{valid_login}' session was invalidated during lookup"),
+                ));
+            }
+            guard.entries.insert(
+                key,
+                CachedIntrospection {
+                    response: parsed.clone(),
+                    cache_until_ms,
+                },
+            );
+        }
+
+        Ok(parsed)
+    }
+
+    /// Connects once to `GET /internal/auth/v1/events` and processes SSE invalidation frames
+    /// until the stream closes or errors, clearing cached entries on disconnect.
+    pub async fn run_sse_stream_once(&self) -> Result<(), String> {
+        let resp = self
+            .inner
+            .http
+            .get(self.events_url())
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+            .map_err(|e| {
+                self.clear_cache();
+                format!("SSE connect failed: {e}")
+            })?;
+
+        if !resp.status().is_success() {
+            self.clear_cache();
+            return Err(format!("SSE endpoint returned status {}", resp.status()));
+        }
+
+        let mut resp = resp;
+        let mut buffer = String::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let chunk_text = String::from_utf8_lossy(&chunk);
+                    for line_chunk in chunk_text.split_inclusive('\n') {
+                        if let Some(stripped) = line_chunk.strip_suffix("\r\n") {
+                            buffer.push_str(stripped);
+                            buffer.push('\n');
+                        } else {
+                            buffer.push_str(line_chunk);
+                        }
+                    }
+                    parse_sse_chunk_buffer(&mut buffer, |ev| {
+                        self.apply_invalidation_event(&ev);
+                    });
+                }
+                Ok(None) => {
+                    self.clear_cache();
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.clear_cache();
+                    return Err(format!("SSE stream read error: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Spawns a background tokio task maintaining the SSE invalidation stream with automatic reconnect.
+    pub fn spawn_sse_invalidation_listener(&self) -> tokio::task::JoinHandle<()> {
+        let client = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = client.run_sse_stream_once().await {
+                    tracing::warn!(
+                        error = %err,
+                        url = %client.events_url(),
+                        "Auth invalidation SSE stream disconnected; cleared cache and retrying"
+                    );
+                }
+                tokio::time::sleep(client.inner.sse_reconnect_delay).await;
+            }
+        })
+    }
+}
+
+fn parse_sse_chunk_buffer(buffer: &mut String, mut on_event: impl FnMut(SessionInvalidationEvent)) {
+    while let Some(sep_idx) = buffer.find("\n\n") {
+        let block = buffer[..sep_idx].to_string();
+        buffer.drain(..sep_idx + 2);
+
+        let mut event_name: Option<&str> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        for raw_line in block.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = Some(ev.trim());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let value = data.strip_prefix(' ').unwrap_or(data);
+                data_lines.push(value);
+            }
+        }
+
+        if data_lines.is_empty() {
+            continue;
+        }
+
+        let accept_event = event_name.is_none_or(|name| {
+            matches!(
+                name,
+                "message" | "session_invalidated" | "session_invalidation" | "invalidation"
+            )
+        });
+        if !accept_event {
+            continue;
+        }
+
+        let payload = data_lines.join("\n");
+        if let Ok(event) = serde_json::from_str::<SessionInvalidationEvent>(&payload) {
+            on_event(event);
+        } else {
+            tracing::debug!("Ignoring non-invalidation SSE payload on auth events stream");
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TransportIdentity {
+    ForwardedUser {
+        login: String,
+        readonly_attenuated: bool,
+    },
+    ServiceOnly(ServiceTokenKind),
+    AnonymousProxy,
+}
+
+fn eval_has_required_policy(eval: &SessionEvaluation, required_policy: &str) -> bool {
+    if matches!(
+        required_policy,
+        POLICY_CD_UNREDACTED_READ | POLICY_AB_UNREDACTED_READ
+    ) {
+        eval.policies.has_unredacted_read(required_policy)
+    } else {
+        eval.has_policy_str(required_policy)
+    }
+}
+
+fn introspection_has_required_policy(
+    resp: &SessionIntrospectionResponse,
+    required_policy: &str,
+    now_ms: u64,
+) -> bool {
+    if matches!(
+        required_policy,
+        POLICY_CD_UNREDACTED_READ | POLICY_AB_UNREDACTED_READ
+    ) {
+        resp.has_unredacted_read_at(required_policy, now_ms)
+    } else {
+        resp.has_policy_at(required_policy, now_ms)
+    }
+}
+
 /// Combined service-token + `mu-auth` policy-folio authorizer used by [`crate::api::CdApiState`].
 #[derive(Clone)]
 pub struct CdAuthorizer {
@@ -295,6 +916,7 @@ pub struct CdAuthorizer {
     proxy_secret: Option<String>,
     authority: Arc<RwLock<AuthAuthority>>,
     operators: Arc<RwLock<HashMap<String, BoundOperatorSession>>>,
+    introspection: Option<SessionIntrospectionClient>,
 }
 
 impl std::fmt::Debug for CdAuthorizer {
@@ -314,6 +936,10 @@ impl std::fmt::Debug for CdAuthorizer {
                 &self.proxy_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("operator_count", &operator_count)
+            .field(
+                "introspection_url",
+                &self.introspection.as_ref().map(|c| c.base_url()),
+            )
             .finish()
     }
 }
@@ -330,7 +956,21 @@ impl CdAuthorizer {
             proxy_secret: None,
             authority: Arc::new(RwLock::new(default_authority())),
             operators: Arc::new(RwLock::new(HashMap::new())),
+            introspection: None,
         }
+    }
+
+    /// Configures a live `step-ca` mTLS [`SessionIntrospectionClient`] for dynamic user session evaluation.
+    #[must_use]
+    pub fn with_introspection_client(mut self, client: SessionIntrospectionClient) -> Self {
+        self.introspection = Some(client);
+        self
+    }
+
+    /// Returns the configured [`SessionIntrospectionClient`], if any.
+    #[must_use]
+    pub fn introspection_client(&self) -> Option<&SessionIntrospectionClient> {
+        self.introspection.as_ref()
     }
 
     /// Configures an optional dedicated strictly read-only service bearer token scoped exclusively
@@ -599,39 +1239,43 @@ impl CdAuthorizer {
         }
     }
 
-    /// Authenticates transport credentials (`Authorization: Bearer` / `X-Proxy-Secret` +
-    /// `X-Forwarded-User`) and evaluates the required `mu-auth` policy at `now_ms`.
-    pub fn authorize_at(
+    fn authenticate_transport(
         &self,
         headers: &HeaderMap,
         required_policy: &str,
-        now_ms: u64,
-    ) -> Result<AuthorizedCaller, AuthRejection> {
+    ) -> Result<TransportIdentity, AuthRejection> {
         let service_token_kind = self.verify_bearer_token(headers)?;
 
-        let proxy_secrets: Vec<&str> = headers
-            .get_all(HEADER_PROXY_SECRET)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        if proxy_secrets.len() > 1 {
+        let proxy_secret_headers: Vec<_> = headers.get_all(HEADER_PROXY_SECRET).iter().collect();
+        if proxy_secret_headers.len() > 1 {
             return Err(AuthRejection::unauthorized(
                 "duplicate X-Proxy-Secret header",
             ));
         }
+        let proxy_secret_value = match proxy_secret_headers.first() {
+            Some(v) => Some(
+                v.to_str()
+                    .map_err(|_| AuthRejection::unauthorized("invalid X-Proxy-Secret header"))?,
+            ),
+            None => None,
+        };
 
-        let forwarded_users: Vec<&str> = headers
-            .get_all(HEADER_FORWARDED_USER)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        if forwarded_users.len() > 1 {
+        let forwarded_user_headers: Vec<_> =
+            headers.get_all(HEADER_FORWARDED_USER).iter().collect();
+        if forwarded_user_headers.len() > 1 {
             return Err(AuthRejection::unauthorized(
                 "duplicate X-Forwarded-User header",
             ));
         }
+        let forwarded_user_value = match forwarded_user_headers.first() {
+            Some(v) => Some(
+                v.to_str()
+                    .map_err(|_| AuthRejection::unauthorized("invalid X-Forwarded-User header"))?,
+            ),
+            None => None,
+        };
 
-        let proxy_verified = if let Some(presented_secret) = proxy_secrets.first() {
+        let proxy_verified = if let Some(presented_secret) = proxy_secret_value {
             let Some(expected) = self.proxy_secret.as_deref() else {
                 return Err(AuthRejection::unauthorized("unconfigured X-Proxy-Secret"));
             };
@@ -643,7 +1287,11 @@ impl CdAuthorizer {
             false
         };
 
-        if let Some(raw_user) = forwarded_users.first() {
+        // Proxy Identity Precedence: whenever a verified edge proxy forwards X-Forwarded-User,
+        // authorize strictly under the forwarded user's evaluated folios/policies rather than any
+        // accompanying service Authorization: Bearer header (monotonic read-only attenuation still
+        // caps privileges when a ReadOnlyService token is also present).
+        if let Some(raw_user) = forwarded_user_value {
             if !proxy_verified {
                 return Err(AuthRejection::unauthorized(
                     "X-Forwarded-User without verified X-Proxy-Secret",
@@ -663,119 +1311,256 @@ impl CdAuthorizer {
                 ));
             }
 
-            let bound = self
-                .operators
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&login.to_ascii_lowercase())
-                .cloned();
-
-            let Some(session) = bound else {
-                return Err(AuthRejection::forbidden(
-                    "authorization_denied",
-                    format!("operator '{login}' has no bound role folio"),
-                ));
-            };
-
-            let eval = self
-                .authority
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .evaluate_session(&session.principal, &session.leases, now_ms)
-                .map_err(|e| AuthRejection::forbidden("authorization_denied", e.to_string()))?;
-
-            if eval.passkey_enrollment_required {
-                return Err(AuthRejection::forbidden(
-                    "passkey_enrollment_required",
-                    "enroll at least one Passkey before accessing protected resources",
-                ));
-            }
-
-            if !eval.has_policy_str(required_policy) {
-                return Err(AuthRejection::forbidden(
-                    "insufficient_policy_folio",
-                    format!("missing required policy '{required_policy}'"),
-                ));
-            }
-
-            return Ok(AuthorizedCaller {
-                principal_login: eval.principal_login.clone(),
-                service_only: false,
-                readonly_service: readonly_attenuated,
-                can_read_steps: eval.has_policy_str(POLICY_CD_STEPS_READ),
-                can_read_gate_logs: !readonly_attenuated
-                    && eval.has_policy_str(POLICY_AB_GATE_LOGS_READ),
-                can_rollback: !readonly_attenuated && eval.has_policy_str(POLICY_AB_ROLLBACK),
+            return Ok(TransportIdentity::ForwardedUser {
+                login,
+                readonly_attenuated,
             });
         }
 
-        // Pure read-only service caller (MU_CD_CONTROLLER_READONLY_TOKEN_FILE /
-        // MU_CD_READONLY_TOKEN_FILE): strictly limited to read-only CD/A|B inspection policies
-        // (`cd:runs.read`, `cd:steps.read`, `ab:slots.read`); never permits mutating routes or
-        // unredacted gate logs.
-        if service_token_kind == ServiceTokenKind::ReadOnlyService {
-            if !is_readonly_service_policy(required_policy) {
-                return Err(AuthRejection::forbidden(
-                    "insufficient_policy_folio",
-                    format!("read-only service token lacks permission for '{required_policy}'"),
-                ));
+        // Service Bearer auth is reserved strictly for non-proxy service calls without X-Forwarded-User.
+        match service_token_kind {
+            ServiceTokenKind::ReadOnlyService | ServiceTokenKind::FullService => {
+                Ok(TransportIdentity::ServiceOnly(service_token_kind))
             }
-            return Ok(AuthorizedCaller {
-                principal_login: None,
-                service_only: true,
-                readonly_service: true,
-                can_read_steps: true,
-                can_read_gate_logs: false,
-                can_rollback: false,
-            });
+            ServiceTokenKind::None if proxy_verified => Ok(TransportIdentity::AnonymousProxy),
+            ServiceTokenKind::None => Err(AuthRejection::unauthorized(
+                "missing or invalid credentials",
+            )),
         }
+    }
 
-        // Pure service-to-service caller (MU_CD_CONTROLLER_API_TOKEN_FILE / MUCONDE_CD_API_TOKEN_FILE)
-        // with no proxied user: permits read-only CD/A|B slots + automated CI->CD trigger, never gate logs or ab:rollback.
-        if service_token_kind == ServiceTokenKind::FullService {
-            if !is_full_service_policy(required_policy) {
-                return Err(AuthRejection::forbidden(
-                    "insufficient_policy_folio",
-                    format!("service token lacks user folio permission for '{required_policy}'"),
-                ));
-            }
-            return Ok(AuthorizedCaller {
-                principal_login: None,
-                service_only: true,
-                readonly_service: false,
-                can_read_steps: true,
-                can_read_gate_logs: false,
-                can_rollback: false,
-            });
-        }
+    fn authorize_local_user_at(
+        &self,
+        login: &str,
+        readonly_attenuated: bool,
+        required_policy: &str,
+        now_ms: u64,
+    ) -> Result<AuthorizedCaller, AuthRejection> {
+        let bound = self
+            .operators
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&login.to_ascii_lowercase())
+            .cloned();
 
-        // Edge proxy request with verified secret and no X-Forwarded-User evaluates Anonymous.
-        if proxy_verified {
-            let eval = self
-                .authority
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .evaluate_session(&Principal::Anonymous, &RoleLeases::new(), now_ms)
-                .map_err(|e| AuthRejection::forbidden("authorization_denied", e.to_string()))?;
-            if eval.has_policy_str(required_policy) {
-                return Ok(AuthorizedCaller {
-                    principal_login: None,
-                    service_only: false,
-                    readonly_service: false,
-                    can_read_steps: eval.has_policy_str(POLICY_CD_STEPS_READ),
-                    can_read_gate_logs: eval.has_policy_str(POLICY_AB_GATE_LOGS_READ),
-                    can_rollback: eval.has_policy_str(POLICY_AB_ROLLBACK),
-                });
-            }
+        let Some(session) = bound else {
             return Err(AuthRejection::forbidden(
-                "insufficient_policy_folio",
-                format!("anonymous principal lacks policy '{required_policy}'"),
+                "authorization_denied",
+                format!("operator '{login}' has no bound role folio"),
+            ));
+        };
+
+        let eval = self
+            .authority
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .evaluate_session(&session.principal, &session.leases, now_ms)
+            .map_err(|e| AuthRejection::forbidden("authorization_denied", e.to_string()))?;
+
+        if eval.passkey_enrollment_required {
+            return Err(AuthRejection::forbidden(
+                "passkey_enrollment_required",
+                "enroll at least one Passkey before accessing protected resources",
             ));
         }
 
-        Err(AuthRejection::unauthorized(
-            "missing or invalid credentials",
-        ))
+        if !eval_has_required_policy(&eval, required_policy) {
+            return Err(AuthRejection::forbidden(
+                "insufficient_policy_folio",
+                format!("missing required policy '{required_policy}'"),
+            ));
+        }
+
+        Ok(AuthorizedCaller {
+            principal_login: eval.principal_login.clone(),
+            service_only: false,
+            readonly_service: readonly_attenuated,
+            can_read_steps: eval.has_policy_str(POLICY_CD_STEPS_READ),
+            can_read_gate_logs: !readonly_attenuated
+                && eval.has_policy_str(POLICY_AB_GATE_LOGS_READ),
+            can_rollback: !readonly_attenuated && eval.has_policy_str(POLICY_AB_ROLLBACK),
+            can_read_unredacted_cd: !readonly_attenuated
+                && eval.policies.has_unredacted_read(POLICY_CD_UNREDACTED_READ),
+            can_read_unredacted_ab: !readonly_attenuated
+                && eval.policies.has_unredacted_read(POLICY_AB_UNREDACTED_READ),
+        })
+    }
+
+    fn authorize_introspected_user(
+        resp: &SessionIntrospectionResponse,
+        readonly_attenuated: bool,
+        required_policy: &str,
+        now_ms: u64,
+    ) -> Result<AuthorizedCaller, AuthRejection> {
+        if !resp.is_valid_at(now_ms) {
+            return Err(AuthRejection::forbidden(
+                "session_expired_or_revoked",
+                "operator session is expired or revoked",
+            ));
+        }
+        if !introspection_has_required_policy(resp, required_policy, now_ms) {
+            return Err(AuthRejection::forbidden(
+                "insufficient_policy_folio",
+                format!("missing required policy '{required_policy}'"),
+            ));
+        }
+        Ok(AuthorizedCaller {
+            principal_login: Some(resp.principal.clone()),
+            service_only: false,
+            readonly_service: readonly_attenuated,
+            can_read_steps: resp.has_policy_at(POLICY_CD_STEPS_READ, now_ms),
+            can_read_gate_logs: !readonly_attenuated
+                && resp.has_policy_at(POLICY_AB_GATE_LOGS_READ, now_ms),
+            can_rollback: !readonly_attenuated && resp.has_policy_at(POLICY_AB_ROLLBACK, now_ms),
+            can_read_unredacted_cd: !readonly_attenuated
+                && resp.has_unredacted_read_at(POLICY_CD_UNREDACTED_READ, now_ms),
+            can_read_unredacted_ab: !readonly_attenuated
+                && resp.has_unredacted_read_at(POLICY_AB_UNREDACTED_READ, now_ms),
+        })
+    }
+
+    fn authorize_service_or_anonymous_at(
+        &self,
+        identity: TransportIdentity,
+        required_policy: &str,
+        now_ms: u64,
+    ) -> Result<AuthorizedCaller, AuthRejection> {
+        match identity {
+            TransportIdentity::ServiceOnly(ServiceTokenKind::ReadOnlyService) => {
+                if !is_readonly_service_policy(required_policy) {
+                    return Err(AuthRejection::forbidden(
+                        "insufficient_policy_folio",
+                        format!("read-only service token lacks permission for '{required_policy}'"),
+                    ));
+                }
+                Ok(AuthorizedCaller {
+                    principal_login: None,
+                    service_only: true,
+                    readonly_service: true,
+                    can_read_steps: true,
+                    can_read_gate_logs: false,
+                    can_rollback: false,
+                    can_read_unredacted_cd: false,
+                    can_read_unredacted_ab: false,
+                })
+            }
+            TransportIdentity::ServiceOnly(ServiceTokenKind::FullService) => {
+                if !is_full_service_policy(required_policy) {
+                    return Err(AuthRejection::forbidden(
+                        "insufficient_policy_folio",
+                        format!(
+                            "service token lacks user folio permission for '{required_policy}'"
+                        ),
+                    ));
+                }
+                Ok(AuthorizedCaller {
+                    principal_login: None,
+                    service_only: true,
+                    readonly_service: false,
+                    can_read_steps: true,
+                    can_read_gate_logs: false,
+                    can_rollback: false,
+                    can_read_unredacted_cd: false,
+                    can_read_unredacted_ab: false,
+                })
+            }
+            TransportIdentity::AnonymousProxy => {
+                let eval = self
+                    .authority
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .evaluate_session(&Principal::Anonymous, &RoleLeases::new(), now_ms)
+                    .map_err(|e| AuthRejection::forbidden("authorization_denied", e.to_string()))?;
+                if eval_has_required_policy(&eval, required_policy) {
+                    return Ok(AuthorizedCaller {
+                        principal_login: None,
+                        service_only: false,
+                        readonly_service: false,
+                        can_read_steps: eval.has_policy_str(POLICY_CD_STEPS_READ),
+                        can_read_gate_logs: eval.has_policy_str(POLICY_AB_GATE_LOGS_READ),
+                        can_rollback: eval.has_policy_str(POLICY_AB_ROLLBACK),
+                        can_read_unredacted_cd: eval
+                            .policies
+                            .has_unredacted_read(POLICY_CD_UNREDACTED_READ),
+                        can_read_unredacted_ab: eval
+                            .policies
+                            .has_unredacted_read(POLICY_AB_UNREDACTED_READ),
+                    });
+                }
+                Err(AuthRejection::forbidden(
+                    "insufficient_policy_folio",
+                    format!("anonymous principal lacks policy '{required_policy}'"),
+                ))
+            }
+            TransportIdentity::ServiceOnly(ServiceTokenKind::None)
+            | TransportIdentity::ForwardedUser { .. } => Err(AuthRejection::unauthorized(
+                "missing or invalid credentials",
+            )),
+        }
+    }
+
+    /// Synchronously authenticates transport credentials (`Authorization: Bearer` /
+    /// `X-Proxy-Secret` + `X-Forwarded-User`) against local `AuthAuthority` bindings at `now_ms`.
+    ///
+    /// When a live mTLS [`SessionIntrospectionClient`] is configured, callers should use
+    /// [`Self::authorize_request_at`]; synchronous calls fail closed for forwarded users if
+    /// remote introspection is enabled.
+    pub fn authorize_at(
+        &self,
+        headers: &HeaderMap,
+        required_policy: &str,
+        now_ms: u64,
+    ) -> Result<AuthorizedCaller, AuthRejection> {
+        match self.authenticate_transport(headers, required_policy)? {
+            TransportIdentity::ForwardedUser {
+                login,
+                readonly_attenuated,
+            } => {
+                if self.introspection.is_some() {
+                    return Err(AuthRejection::forbidden(
+                        "authorization_denied",
+                        "live mTLS session introspection requires async authorize_request_at",
+                    ));
+                }
+                self.authorize_local_user_at(&login, readonly_attenuated, required_policy, now_ms)
+            }
+            other => self.authorize_service_or_anonymous_at(other, required_policy, now_ms),
+        }
+    }
+
+    /// Asynchronously authenticates transport credentials (`Authorization: Bearer` /
+    /// `X-Proxy-Secret` + `X-Forwarded-User`) using the `step-ca` mTLS introspection cache when
+    /// configured, or the local `AuthAuthority` fallback store when unconfigured.
+    pub async fn authorize_request_at(
+        &self,
+        headers: &HeaderMap,
+        required_policy: &str,
+        now_ms: u64,
+    ) -> Result<AuthorizedCaller, AuthRejection> {
+        match self.authenticate_transport(headers, required_policy)? {
+            TransportIdentity::ForwardedUser {
+                login,
+                readonly_attenuated,
+            } => {
+                if let Some(ref client) = self.introspection {
+                    let introspected = client.lookup_or_fetch(&login, now_ms).await?;
+                    Self::authorize_introspected_user(
+                        &introspected,
+                        readonly_attenuated,
+                        required_policy,
+                        now_ms,
+                    )
+                } else {
+                    self.authorize_local_user_at(
+                        &login,
+                        readonly_attenuated,
+                        required_policy,
+                        now_ms,
+                    )
+                }
+            }
+            other => self.authorize_service_or_anonymous_at(other, required_policy, now_ms),
+        }
     }
 }
 
@@ -1187,5 +1972,461 @@ mod tests {
                 .status,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn test_auth_introspection_config_env_precedence_and_fallbacks() {
+        let canonical = HashMap::from([
+            (
+                "MU_CD_CONTROLLER_AUTH_INTROSPECTION_URL",
+                "https://node-a.example.invalid:8443/internal/auth/v1/",
+            ),
+            (
+                "MU_AUTH_INTROSPECTION_URL",
+                "https://fallback.example.invalid:8443",
+            ),
+            ("MU_CD_CONTROLLER_MTLS_CERT", "/etc/mu-cd/mtls.crt"),
+            ("MU_AUTH_MTLS_CERT", "/etc/mu-auth/mtls.crt"),
+            ("MU_CD_CONTROLLER_MTLS_KEY", "/etc/mu-cd/mtls.key"),
+            ("MU_AUTH_MTLS_KEY", "/etc/mu-auth/mtls.key"),
+            ("MU_CD_CONTROLLER_MTLS_CA", "/etc/mu-cd/mtls-ca.crt"),
+            ("MU_AUTH_MTLS_CA", "/etc/mu-auth/mtls-ca.crt"),
+        ]);
+        let cfg =
+            AuthIntrospectionConfig::from_env_lookup(&|k| canonical.get(k).map(|v| (*v).into()));
+        assert!(cfg.is_configured());
+        assert_eq!(
+            cfg.introspection_url.as_deref(),
+            Some("https://node-a.example.invalid:8443")
+        );
+        assert_eq!(
+            cfg.mtls_cert_path,
+            Some(PathBuf::from("/etc/mu-cd/mtls.crt"))
+        );
+        assert_eq!(
+            cfg.mtls_key_path,
+            Some(PathBuf::from("/etc/mu-cd/mtls.key"))
+        );
+        assert_eq!(
+            cfg.mtls_ca_path,
+            Some(PathBuf::from("/etc/mu-cd/mtls-ca.crt"))
+        );
+
+        let fallback = HashMap::from([
+            (
+                "MU_AUTH_INTROSPECTION_URL",
+                "https://node-b.example.invalid:8443/internal/auth/v1/sessions",
+            ),
+            ("MUCONDE_TLS_CLIENT_CERT", "/etc/muconde/client.crt"),
+            ("MUCONDE_TLS_CLIENT_KEY", "/etc/muconde/client.key"),
+            ("MUCONDE_TLS_CA_CERT", "/etc/muconde/ca.crt"),
+        ]);
+        let cfg_fb =
+            AuthIntrospectionConfig::from_env_lookup(&|k| fallback.get(k).map(|v| (*v).into()));
+        assert_eq!(
+            cfg_fb.introspection_url.as_deref(),
+            Some("https://node-b.example.invalid:8443")
+        );
+        assert_eq!(
+            cfg_fb.mtls_cert_path,
+            Some(PathBuf::from("/etc/muconde/client.crt"))
+        );
+        assert_eq!(
+            cfg_fb.mtls_key_path,
+            Some(PathBuf::from("/etc/muconde/client.key"))
+        );
+        assert_eq!(
+            cfg_fb.mtls_ca_path,
+            Some(PathBuf::from("/etc/muconde/ca.crt"))
+        );
+
+        let unset = AuthIntrospectionConfig::from_env_lookup(&|_| None);
+        assert!(!unset.is_configured());
+    }
+
+    #[test]
+    fn test_proxy_identity_precedence_dual_headers_and_unredacted_roles() {
+        let now = 1_700_000_000_000;
+        let auth =
+            CdAuthorizer::new(Some("svc-tok".into())).with_proxy_secret(Some("proxy-sec".into()));
+        auth.bind_operator("alice", 1, &[ROLE_MEMBER], &[], false, now)
+            .unwrap();
+        auth.bind_operator(
+            "carol",
+            1,
+            &[ROLE_AB_EMERGENCY],
+            &[ROLE_AB_EMERGENCY],
+            true,
+            now,
+        )
+        .unwrap();
+        auth.bind_operator(
+            "diag",
+            1,
+            &[ROLE_DIAGNOSTIC_INSPECTOR],
+            &[ROLE_DIAGNOSTIC_INSPECTOR],
+            true,
+            now,
+        )
+        .unwrap();
+
+        // Dual headers (full service Bearer + valid proxy + member alice):
+        // must authorize strictly as alice, NOT grant cd:service.deploy from the service Bearer!
+        let dual_alice = headers_with(&[
+            ("authorization", "Bearer svc-tok"),
+            ("x-proxy-secret", "proxy-sec"),
+            ("x-forwarded-user", "alice"),
+        ]);
+        assert_eq!(
+            auth.authorize_at(&dual_alice, POLICY_CD_SERVICE_DEPLOY, now)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let alice_runs = auth
+            .authorize_at(&dual_alice, POLICY_CD_RUNS_READ, now)
+            .unwrap();
+        assert_eq!(alice_runs.principal_login.as_deref(), Some("alice"));
+        assert!(!alice_runs.service_only);
+        assert!(!alice_runs.can_read_unredacted_cd);
+        assert!(!alice_runs.can_read_unredacted_ab);
+
+        // Dual headers (full service Bearer + valid proxy + emergency carol):
+        // carol unlocks ab:rollback even though service Bearer alone forbids ab:rollback!
+        let dual_carol = headers_with(&[
+            ("authorization", "Bearer svc-tok"),
+            ("x-proxy-secret", "proxy-sec"),
+            ("x-forwarded-user", "carol"),
+        ]);
+        let carol_rb = auth
+            .authorize_at(&dual_carol, POLICY_AB_ROLLBACK, now + 5_000)
+            .unwrap();
+        assert_eq!(carol_rb.principal_login.as_deref(), Some("carol"));
+        assert!(!carol_rb.service_only);
+        assert!(carol_rb.can_rollback);
+        // Once carol's timed lease expires, dual headers still fail closed.
+        assert_eq!(
+            auth.authorize_at(&dual_carol, POLICY_AB_ROLLBACK, now + 301_000)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Dual headers with diagnostic-inspector unlocks cd:unredacted.read and ab:unredacted.read.
+        let dual_diag = headers_with(&[
+            ("authorization", "Bearer svc-tok"),
+            ("x-proxy-secret", "proxy-sec"),
+            ("x-forwarded-user", "diag"),
+        ]);
+        let diag_caller = auth
+            .authorize_at(&dual_diag, POLICY_CD_UNREDACTED_READ, now + 1_000)
+            .unwrap();
+        assert!(diag_caller.can_read_unredacted_cd);
+        assert!(diag_caller.can_read_unredacted_ab);
+        assert!(diag_caller.can_read_gate_logs);
+
+        // Service-only request (no X-Forwarded-User) permits cd:service.deploy.
+        let svc_only = headers_with(&[("authorization", "Bearer svc-tok")]);
+        let svc_caller = auth
+            .authorize_at(&svc_only, POLICY_CD_SERVICE_DEPLOY, now)
+            .unwrap();
+        assert!(svc_caller.service_only);
+        assert!(!svc_caller.can_read_unredacted_cd);
+        assert!(!svc_caller.can_read_unredacted_ab);
+    }
+
+    #[test]
+    fn test_sse_invalidation_parser_handles_split_chunks_and_events() {
+        let mut buf = String::new();
+        let mut received = Vec::new();
+
+        buf.push_str(": heartbeat\n\nevent: session_invalidated\ndata: {\"login\":\"Alice\",");
+        parse_sse_chunk_buffer(&mut buf, |ev| received.push(ev));
+        assert!(received.is_empty());
+
+        buf.push_str("\"reason\":\"revoked\",\"effective_at_ms\":1700000000000}\n\n");
+        buf.push_str("event: ping\ndata: ignore-me\n\n");
+        buf.push_str("data: {\"login\":\"bob\",\"reason\":\"lease_expired\",\"effective_at_ms\":1700000005000}\n\n");
+        parse_sse_chunk_buffer(&mut buf, |ev| received.push(ev));
+
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].login, "Alice");
+        assert_eq!(received[0].reason, "revoked");
+        assert_eq!(received[1].login, "bob");
+        assert_eq!(received[1].reason, "lease_expired");
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_mtls_introspection_cache_invalidation_and_revocation() {
+        use axum::extract::Path as AxPath;
+        use axum::response::sse::{Event, KeepAlive, Sse};
+        use axum::routing::get;
+        use axum::Router;
+        use std::convert::Infallible;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::broadcast;
+        use tokio_rustls::TlsAcceptor;
+
+        TlsConfig::ensure_crypto_provider();
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["Test Step CA".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let srv_params =
+            rcgen::CertificateParams::new(vec!["node-a.example.invalid".into()]).unwrap();
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cli_params = rcgen::CertificateParams::new(vec!["mu-cd-controller".into()]).unwrap();
+        let cli_key = rcgen::KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(ca_cert.der().clone()).unwrap();
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
+            .build()
+            .unwrap();
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![srv_cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(srv_key.serialize_der()),
+                ),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let sessions: Arc<RwLock<HashMap<String, SessionIntrospectionResponse>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let now = 1_700_000_000_000u64;
+        {
+            let mut map = sessions.write().unwrap();
+            map.insert(
+                "alice".into(),
+                SessionIntrospectionResponse {
+                    principal: "alice".into(),
+                    active_roles: BTreeSet::from(["member".into()]),
+                    active_policies: BTreeSet::from([
+                        POLICY_CD_RUNS_READ.into(),
+                        POLICY_CD_STEPS_READ.into(),
+                        POLICY_AB_SLOTS_READ.into(),
+                    ]),
+                    issued_at_ms: now - 1_000,
+                    expires_at_ms: Some(now + 60_000),
+                    revoked: false,
+                },
+            );
+            map.insert(
+                "bob".into(),
+                SessionIntrospectionResponse {
+                    principal: "bob".into(),
+                    active_roles: BTreeSet::from(["super-operator".into()]),
+                    active_policies: BTreeSet::from([
+                        POLICY_CD_RUNS_READ.into(),
+                        POLICY_CD_STEPS_READ.into(),
+                        POLICY_AB_SLOTS_READ.into(),
+                        POLICY_AB_GATE_LOGS_READ.into(),
+                        POLICY_AB_ROLLBACK.into(),
+                        POLICY_CD_UNREDACTED_READ.into(),
+                        POLICY_AB_UNREDACTED_READ.into(),
+                    ]),
+                    issued_at_ms: now - 1_000,
+                    expires_at_ms: Some(now + 60_000),
+                    revoked: false,
+                },
+            );
+        }
+        let (inv_tx, _) = broadcast::channel::<SessionInvalidationEvent>(16);
+
+        let sessions_route = sessions.clone();
+        let tx_route = inv_tx.clone();
+        let app = Router::new()
+            .route(
+                "/internal/auth/v1/sessions/{login}",
+                get(move |AxPath(login): AxPath<String>| {
+                    let map = sessions_route.clone();
+                    async move {
+                        let key = login.to_ascii_lowercase();
+                        match map.read().unwrap().get(&key).cloned() {
+                            Some(s) => (StatusCode::OK, Json(s)).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/internal/auth/v1/events",
+                get(move || {
+                    let rx = tx_route.subscribe();
+                    async move {
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            match rx.recv().await {
+                                Ok(ev) => {
+                                    let data = serde_json::to_string(&ev).unwrap();
+                                    let sse =
+                                        Event::default().event("session_invalidated").data(data);
+                                    Some((Ok::<Event, Infallible>(sse), rx))
+                                }
+                                Err(_) => None,
+                            }
+                        });
+                        Sse::new(stream)
+                            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+                    }
+                }),
+            );
+
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_handle = tokio::spawn(async move {
+            let _ = axum::serve(backend_listener, app).await;
+        });
+
+        let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mtls_addr = mtls_listener.local_addr().unwrap();
+        let mtls_handle = tokio::spawn(async move {
+            while let Ok((tcp, _)) = mtls_listener.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls_stream) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    if let Ok(mut backend) = tokio::net::TcpStream::connect(backend_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut tls_stream, &mut backend).await;
+                    }
+                    let _ = tls_stream.shutdown().await;
+                });
+            }
+        });
+
+        let tls_cfg =
+            TlsConfig::from_pem_strings(ca_cert.pem(), cli_cert.pem(), cli_key.serialize_pem());
+        let http = tls_cfg
+            .build_reqwest_client_builder()
+            .unwrap()
+            .resolve("node-a.example.invalid", mtls_addr)
+            .build()
+            .unwrap();
+        let base_url = format!("https://node-a.example.invalid:{}", mtls_addr.port());
+        let client = SessionIntrospectionClient::with_client(
+            base_url.clone(),
+            http,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Client without mTLS client certificate must fail closed at TLS handshake.
+        let ca_only_http = TlsConfig {
+            ca_cert_pem: Some(ca_cert.pem()),
+            ..Default::default()
+        }
+        .build_reqwest_client_builder()
+        .unwrap()
+        .resolve("node-a.example.invalid", mtls_addr)
+        .build()
+        .unwrap();
+        let no_cert_client = SessionIntrospectionClient::with_client(
+            base_url,
+            ca_only_http,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(no_cert_client.lookup_or_fetch("bob", now).await.is_err());
+
+        let sse_handle = client.spawn_sse_invalidation_listener();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let authorizer = CdAuthorizer::new(Some("svc-tok".into()))
+            .with_proxy_secret(Some("proxy-sec".into()))
+            .with_introspection_client(client.clone());
+
+        // Dual headers (Bearer svc-tok + proxy + bob) authorize strictly under bob's introspected session.
+        let bob_hdrs = headers_with(&[
+            ("authorization", "Bearer svc-tok"),
+            ("x-proxy-secret", "proxy-sec"),
+            ("x-forwarded-user", "bob"),
+        ]);
+        let caller = authorizer
+            .authorize_request_at(&bob_hdrs, POLICY_AB_ROLLBACK, now)
+            .await
+            .unwrap();
+        assert_eq!(caller.principal_login.as_deref(), Some("bob"));
+        assert!(!caller.service_only);
+        assert!(caller.can_rollback);
+        assert!(caller.can_read_unredacted_cd);
+        assert!(caller.can_read_unredacted_ab);
+        assert_eq!(client.fetch_count(), 1);
+        assert_eq!(client.cached_len(), 1);
+
+        // Cached hit does not re-query the mTLS endpoint.
+        let _cached = authorizer
+            .authorize_request_at(&bob_hdrs, POLICY_CD_RUNS_READ, now + 5_000)
+            .await
+            .unwrap();
+        assert_eq!(client.fetch_count(), 1);
+
+        // Dual headers for alice cannot trigger cd:service.deploy despite Bearer svc-tok.
+        let alice_hdrs = headers_with(&[
+            ("authorization", "Bearer svc-tok"),
+            ("x-proxy-secret", "proxy-sec"),
+            ("x-forwarded-user", "alice"),
+        ]);
+        assert_eq!(
+            authorizer
+                .authorize_request_at(&alice_hdrs, POLICY_CD_SERVICE_DEPLOY, now)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Expired lease fails closed even when cached!
+        assert_eq!(
+            authorizer
+                .authorize_request_at(&alice_hdrs, POLICY_CD_RUNS_READ, now + 61_000)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // Revoke bob and emit SSE invalidation event -> cache evicted and next request fails closed.
+        sessions.write().unwrap().get_mut("bob").unwrap().revoked = true;
+        inv_tx
+            .send(SessionInvalidationEvent {
+                login: "bob".into(),
+                reason: "revoked".into(),
+                effective_at_ms: now + 10_000,
+            })
+            .unwrap();
+
+        let mut evicted = false;
+        for _ in 0..40 {
+            if authorizer
+                .authorize_request_at(&bob_hdrs, POLICY_AB_ROLLBACK, now + 10_000)
+                .await
+                .is_err()
+            {
+                evicted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(evicted, "SSE invalidation must evict bob and fail closed");
+
+        sse_handle.abort();
+        mtls_handle.abort();
+        backend_handle.abort();
     }
 }
