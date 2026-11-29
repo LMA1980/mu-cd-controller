@@ -1941,35 +1941,29 @@ mod tests {
             proxy_secret=edge-42 aws=AKIAIOSFODNN7EXAMPLE";
 
         let redacted = sanitize_diagnostic_text(raw, false);
-        assert!(!redacted.contains("/var/lib/mu-cd/slots/b"), "{redacted}");
-        assert!(!redacted.contains("/srv/muconde/app.yml"), "{redacted}");
-        assert!(!redacted.contains("192.0.2.42"), "{redacted}");
-        assert!(!redacted.contains("2001:db8::9"), "{redacted}");
-        assert!(!redacted.contains("super-pw"), "{redacted}");
-        assert!(!redacted.contains("jwt-secret-123"), "{redacted}");
-        assert!(!redacted.contains("ghp_1234567890abcdef1234"), "{redacted}");
-        assert!(!redacted.contains("edge-42"), "{redacted}");
-        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"), "{redacted}");
-        assert!(redacted.contains(REDACTED_PATH_PLACEHOLDER), "{redacted}");
-        assert!(redacted.contains(REDACTED_IP_PLACEHOLDER), "{redacted}");
-        assert!(redacted.contains(REDACTED_PLACEHOLDER), "{redacted}");
+        assert!(!redacted.contains("/var/lib/mu-cd/slots/b"));
+        assert!(!redacted.contains("/srv/muconde/app.yml"));
+        assert!(!redacted.contains("192.0.2.42"));
+        assert!(!redacted.contains("2001:db8::9"));
+        assert!(!redacted.contains("super-pw"));
+        assert!(!redacted.contains("jwt-secret-123"));
+        assert!(!redacted.contains("ghp_1234567890abcdef1234"));
+        assert!(!redacted.contains("edge-42"));
+        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(redacted.contains(REDACTED_PATH_PLACEHOLDER));
+        assert!(redacted.contains(REDACTED_IP_PLACEHOLDER));
+        assert!(redacted.contains(REDACTED_PLACEHOLDER));
 
         // With unredacted grant: local paths and IPs stay visible, secrets remain scrubbed!
         let unredacted = sanitize_diagnostic_text(raw, true);
-        assert!(
-            unredacted.contains("/var/lib/mu-cd/slots/b"),
-            "{unredacted}"
-        );
-        assert!(unredacted.contains("192.0.2.42:8446"), "{unredacted}");
-        assert!(unredacted.contains("[2001:db8::9]:8443"), "{unredacted}");
-        assert!(!unredacted.contains("super-pw"), "{unredacted}");
-        assert!(!unredacted.contains("jwt-secret-123"), "{unredacted}");
-        assert!(
-            !unredacted.contains("ghp_1234567890abcdef1234"),
-            "{unredacted}"
-        );
-        assert!(!unredacted.contains("edge-42"), "{unredacted}");
-        assert!(!unredacted.contains("AKIAIOSFODNN7EXAMPLE"), "{unredacted}");
+        assert!(unredacted.contains("/var/lib/mu-cd/slots/b"));
+        assert!(unredacted.contains("192.0.2.42:8446"));
+        assert!(unredacted.contains("[2001:db8::9]:8443"));
+        assert!(!unredacted.contains("super-pw"));
+        assert!(!unredacted.contains("jwt-secret-123"));
+        assert!(!unredacted.contains("ghp_1234567890abcdef1234"));
+        assert!(!unredacted.contains("edge-42"));
+        assert!(!unredacted.contains("AKIAIOSFODNN7EXAMPLE"));
 
         // Benign log lines and version strings must not be falsely redacted.
         for benign in [

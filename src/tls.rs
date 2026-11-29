@@ -203,9 +203,9 @@ impl TlsConfig {
         Ok(TlsConnector::from(Arc::new(config)))
     }
 
-    /// Builds a configured `reqwest::ClientBuilder` with mTLS and custom CA support.
+    /// Builds a configured `reqwest::ClientBuilder` with HTTPS-only mTLS and custom CA support.
     pub fn build_reqwest_client_builder(&self) -> Result<reqwest::ClientBuilder, TlsError> {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder().https_only(true);
 
         // Add root CA certificates if provided
         if let Some(ref pem) = self.ca_cert_pem {

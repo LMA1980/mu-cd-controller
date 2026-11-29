@@ -2134,16 +2134,16 @@ async fn test_cd_runs_and_gate_unredacted_read_gating_and_secret_scrubbing() {
     .await;
     assert_eq!(s, StatusCode::OK);
     let runs_text = String::from_utf8_lossy(&runs_body);
-    assert!(!runs_text.contains("/var/lib/mu-cd"), "{runs_text}");
-    assert!(!runs_text.contains("/etc/mu-cd/deploy.cfg"), "{runs_text}");
-    assert!(!runs_text.contains("192.0.2.42"), "{runs_text}");
-    assert!(!runs_text.contains("2001:db8::9"), "{runs_text}");
-    assert!(!runs_text.contains("ghp_stepsecret999"), "{runs_text}");
-    assert!(!runs_text.contains("step-jwt-secret"), "{runs_text}");
-    assert!(!runs_text.contains("edge-42"), "{runs_text}");
-    assert!(!runs_text.contains("hunter2"), "{runs_text}");
-    assert!(runs_text.contains(REDACTED_PATH_PLACEHOLDER), "{runs_text}");
-    assert!(runs_text.contains(REDACTED_IP_PLACEHOLDER), "{runs_text}");
+    assert!(!runs_text.contains("/var/lib/mu-cd"));
+    assert!(!runs_text.contains("/etc/mu-cd/deploy.cfg"));
+    assert!(!runs_text.contains("192.0.2.42"));
+    assert!(!runs_text.contains("2001:db8::9"));
+    assert!(!runs_text.contains("ghp_stepsecret999"));
+    assert!(!runs_text.contains("step-jwt-secret"));
+    assert!(!runs_text.contains("edge-42"));
+    assert!(!runs_text.contains("hunter2"));
+    assert!(runs_text.contains(REDACTED_PATH_PLACEHOLDER));
+    assert!(runs_text.contains(REDACTED_IP_PLACEHOLDER));
 
     // Dual-header proxy user alice cannot invoke cd:service.deploy despite accompanying full service Bearer.
     let (s, _, _) = post_json(
@@ -2173,21 +2173,15 @@ async fn test_cd_runs_and_gate_unredacted_read_gating_and_secret_scrubbing() {
     assert_eq!(s, StatusCode::OK);
     let gate_bob: DeploymentGate = serde_json::from_slice(&gate_body).unwrap();
     let bob_excerpt = gate_bob.tests[0].log_excerpt.as_deref().unwrap();
-    assert!(!bob_excerpt.contains("192.0.2.99"), "{bob_excerpt}");
-    assert!(!bob_excerpt.contains("/srv/muconde"), "{bob_excerpt}");
-    assert!(!bob_excerpt.contains("gate-secret-tok"), "{bob_excerpt}");
-    assert!(
-        bob_excerpt.contains(REDACTED_IP_PLACEHOLDER),
-        "{bob_excerpt}"
-    );
-    assert!(
-        bob_excerpt.contains(REDACTED_PATH_PLACEHOLDER),
-        "{bob_excerpt}"
-    );
+    assert!(!bob_excerpt.contains("192.0.2.99"));
+    assert!(!bob_excerpt.contains("/srv/muconde"));
+    assert!(!bob_excerpt.contains("gate-secret-tok"));
+    assert!(bob_excerpt.contains(REDACTED_IP_PLACEHOLDER));
+    assert!(bob_excerpt.contains(REDACTED_PATH_PLACEHOLDER));
     let bob_rb = gate_bob.rollback_detail.as_deref().unwrap();
-    assert!(!bob_rb.contains("192.0.2.99"), "{bob_rb}");
-    assert!(!bob_rb.contains("/srv/muconde"), "{bob_rb}");
-    assert!(!bob_rb.contains("rb-secret-77"), "{bob_rb}");
+    assert!(!bob_rb.contains("192.0.2.99"));
+    assert!(!bob_rb.contains("/srv/muconde"));
+    assert!(!bob_rb.contains("rb-secret-77"));
 
     // 3. Diagnostic-inspector (cd:unredacted.read + ab:unredacted.read) sees unredacted paths/IPs while secrets stay scrubbed!
     for user in ["diag", "superop"] {
@@ -2205,32 +2199,14 @@ async fn test_cd_runs_and_gate_unredacted_read_gating_and_secret_scrubbing() {
         let unredacted_runs = String::from_utf8_lossy(&runs_body);
         assert!(
             unredacted_runs.contains("/var/lib/mu-cd/work/bin"),
-            "{user}: {unredacted_runs}"
+            "{user}"
         );
-        assert!(
-            unredacted_runs.contains("192.0.2.42:8446"),
-            "{user}: {unredacted_runs}"
-        );
-        assert!(
-            unredacted_runs.contains("[2001:db8::9]:8446"),
-            "{user}: {unredacted_runs}"
-        );
-        assert!(
-            !unredacted_runs.contains("ghp_stepsecret999"),
-            "{user} leaked token: {unredacted_runs}"
-        );
-        assert!(
-            !unredacted_runs.contains("step-jwt-secret"),
-            "{user} leaked bearer: {unredacted_runs}"
-        );
-        assert!(
-            !unredacted_runs.contains("edge-42"),
-            "{user} leaked proxy_secret: {unredacted_runs}"
-        );
-        assert!(
-            !unredacted_runs.contains("hunter2"),
-            "{user} leaked password: {unredacted_runs}"
-        );
+        assert!(unredacted_runs.contains("192.0.2.42:8446"), "{user}");
+        assert!(unredacted_runs.contains("[2001:db8::9]:8446"), "{user}");
+        assert!(!unredacted_runs.contains("ghp_stepsecret999"), "{user}");
+        assert!(!unredacted_runs.contains("step-jwt-secret"), "{user}");
+        assert!(!unredacted_runs.contains("edge-42"), "{user}");
+        assert!(!unredacted_runs.contains("hunter2"), "{user}");
 
         let (s, _, gate_body) = get_with_headers(
             app.clone(),
@@ -2245,19 +2221,13 @@ async fn test_cd_runs_and_gate_unredacted_read_gating_and_secret_scrubbing() {
         assert_eq!(s, StatusCode::OK);
         let gate_unredacted: DeploymentGate = serde_json::from_slice(&gate_body).unwrap();
         let excerpt = gate_unredacted.tests[0].log_excerpt.as_deref().unwrap();
-        assert!(excerpt.contains("192.0.2.99:8446"), "{user}: {excerpt}");
-        assert!(
-            excerpt.contains("/srv/muconde/slots/b/bin"),
-            "{user}: {excerpt}"
-        );
-        assert!(
-            !excerpt.contains("gate-secret-tok"),
-            "{user} leaked gate token: {excerpt}"
-        );
+        assert!(excerpt.contains("192.0.2.99:8446"), "{user}");
+        assert!(excerpt.contains("/srv/muconde/slots/b/bin"), "{user}");
+        assert!(!excerpt.contains("gate-secret-tok"), "{user}");
         let rb = gate_unredacted.rollback_detail.as_deref().unwrap();
-        assert!(rb.contains("/srv/muconde/slots/b"), "{user}: {rb}");
-        assert!(rb.contains("192.0.2.99"), "{user}: {rb}");
-        assert!(!rb.contains("rb-secret-77"), "{user} leaked rb token: {rb}");
+        assert!(rb.contains("/srv/muconde/slots/b"), "{user}");
+        assert!(rb.contains("192.0.2.99"), "{user}");
+        assert!(!rb.contains("rb-secret-77"), "{user}");
     }
 }
 
@@ -2458,9 +2428,9 @@ async fn test_live_mtls_introspection_and_sse_invalidation_end_to_end() {
     .await;
     assert_eq!(s, StatusCode::OK);
     let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("192.0.2.55"), "{text}");
-    assert!(text.contains("/srv/app/bin"), "{text}");
-    assert!(!text.contains("hidden-tok"), "{text}");
+    assert!(text.contains("192.0.2.55"));
+    assert!(text.contains("/srv/app/bin"));
+    assert!(!text.contains("hidden-tok"));
 
     // Ensure policy constants are publicly exported and aligned.
     assert_eq!(POLICY_CD_UNREDACTED_READ, "cd:unredacted.read");

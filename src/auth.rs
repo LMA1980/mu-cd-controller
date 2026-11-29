@@ -337,13 +337,17 @@ fn normalize_introspection_base_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return None;
+    }
     let base = trimmed
         .strip_suffix("/internal/auth/v1/sessions")
         .or_else(|| trimmed.strip_suffix("/internal/auth/v1/events"))
         .or_else(|| trimmed.strip_suffix("/internal/auth/v1"))
         .unwrap_or(trimmed)
         .trim_end_matches('/');
-    if base.is_empty() {
+    if base.is_empty() || !base.starts_with("https://") {
         None
     } else {
         Some(base.to_string())
@@ -554,9 +558,13 @@ impl SessionIntrospectionClient {
         request_timeout: Duration,
         sse_reconnect_delay: Duration,
     ) -> Result<Self, TlsError> {
-        let http = tls.build_reqwest_client_builder()?.build().map_err(|e| {
-            TlsError::InvalidCertificate(format!("Failed to build mTLS client: {e}"))
-        })?;
+        let http = tls
+            .build_reqwest_client_builder()?
+            .https_only(true)
+            .build()
+            .map_err(|e| {
+                TlsError::InvalidCertificate(format!("Failed to build mTLS client: {e}"))
+            })?;
         Self::with_client(
             base_url,
             http,
@@ -684,11 +692,20 @@ impl SessionIntrospectionClient {
         };
 
         self.inner.fetch_count.fetch_add(1, Ordering::Relaxed);
-        let url = self.session_url(&valid_login);
+        let url_str = self.session_url(&valid_login);
+        let url = reqwest::Url::parse(&url_str)
+            .ok()
+            .filter(|u| u.scheme() == "https" && u.host_str().is_some())
+            .ok_or_else(|| {
+                AuthRejection::forbidden(
+                    "authorization_denied",
+                    "session introspection URL must use https://",
+                )
+            })?;
         let response = self
             .inner
             .http
-            .get(&url)
+            .get(url)
             .timeout(self.inner.request_timeout)
             .send()
             .await
@@ -764,10 +781,18 @@ impl SessionIntrospectionClient {
     /// Connects once to `GET /internal/auth/v1/events` and processes SSE invalidation frames
     /// until the stream closes or errors, clearing cached entries on disconnect.
     pub async fn run_sse_stream_once(&self) -> Result<(), String> {
+        let events_url_str = self.events_url();
+        let events_url = reqwest::Url::parse(&events_url_str)
+            .ok()
+            .filter(|u| u.scheme() == "https" && u.host_str().is_some())
+            .ok_or_else(|| {
+                self.clear_cache();
+                "SSE introspection URL must use https://".to_string()
+            })?;
         let resp = self
             .inner
             .http
-            .get(self.events_url())
+            .get(events_url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .send()
             .await
@@ -2042,6 +2067,21 @@ mod tests {
 
         let unset = AuthIntrospectionConfig::from_env_lookup(&|_| None);
         assert!(!unset.is_configured());
+
+        // Plaintext http:// introspection URLs must fail closed.
+        let plaintext = HashMap::from([(
+            "MU_CD_CONTROLLER_AUTH_INTROSPECTION_URL",
+            "http://node-a.example.invalid:8443",
+        )]);
+        assert!(!AuthIntrospectionConfig::from_env_lookup(&|k| {
+            plaintext.get(k).map(|v| (*v).into())
+        })
+        .is_configured());
+        assert!(SessionIntrospectionClient::new(
+            "http://node-a.example.invalid:8443",
+            &TlsConfig::default()
+        )
+        .is_err());
     }
 
     #[test]
