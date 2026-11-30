@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
 use tokio_rustls::TlsConnector;
 
 use crate::error::TlsError;
@@ -268,6 +269,77 @@ impl TlsConfig {
             TlsError::InvalidCertificate(format!("Failed to build reqwest client: {e}"))
         })
     }
+}
+
+/// Builds a `rustls::ServerConfig` enforcing mutual TLS (`WebPkiClientVerifier`) backed by
+/// the `step-ca` CA certificate chain.
+pub fn build_tls_server_config(
+    ca_cert_path: impl AsRef<Path>,
+    server_cert_path: impl AsRef<Path>,
+    server_key_path: impl AsRef<Path>,
+) -> Result<rustls::ServerConfig, TlsError> {
+    TlsConfig::ensure_crypto_provider();
+
+    let ca_file = File::open(ca_cert_path.as_ref())?;
+    let mut ca_reader = BufReader::new(ca_file);
+    let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TlsError::InvalidCertificate(format!("Failed to parse CA PEM: {e}")))?;
+    if ca_certs.is_empty() {
+        return Err(TlsError::InvalidCertificate(format!(
+            "CA file {} contains no certificates",
+            ca_cert_path.as_ref().display()
+        )));
+    }
+
+    let mut root_store = rustls::RootCertStore::empty();
+    for cert in ca_certs {
+        root_store.add(cert).map_err(|e| {
+            TlsError::InvalidCertificate(format!("Failed to add CA cert to root store: {e}"))
+        })?;
+    }
+
+    let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
+        .build()
+        .map_err(|e| {
+            TlsError::InvalidCertificate(format!("Failed to build mTLS client verifier: {e}"))
+        })?;
+
+    let srv_file = File::open(server_cert_path.as_ref())?;
+    let mut srv_reader = BufReader::new(srv_file);
+    let srv_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut srv_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            TlsError::InvalidCertificate(format!("Failed to parse server cert PEM: {e}"))
+        })?;
+    if srv_certs.is_empty() {
+        return Err(TlsError::InvalidCertificate(format!(
+            "Server cert file {} contains no certificates",
+            server_cert_path.as_ref().display()
+        )));
+    }
+
+    let key_file = File::open(server_key_path.as_ref())?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| {
+            TlsError::InvalidPrivateKey(format!("Failed to parse server private key PEM: {e}"))
+        })?
+        .ok_or_else(|| {
+            TlsError::InvalidPrivateKey(format!(
+                "Server key file {} contains no private key",
+                server_key_path.as_ref().display()
+            ))
+        })?;
+
+    let mut config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(srv_certs, key)
+        .map_err(|e| {
+            TlsError::InvalidCertificate(format!("Failed to build server TLS config: {e}"))
+        })?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 #[cfg(test)]

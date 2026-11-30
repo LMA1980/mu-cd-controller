@@ -26,9 +26,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::Request;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tokio_rustls::TlsAcceptor;
+use tower::Service as TowerService;
 
 use crate::auth::{
     load_secret_file, AuthIntrospectionConfig, AuthRejection, AuthorizedCaller, CdAuthorizer,
@@ -57,11 +64,26 @@ pub const MAX_DEPLOYMENTS_LIMIT: usize = 256;
 /// Default SSE heartbeat interval.
 pub const DEFAULT_SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
+/// Default `step-ca` CA certificate path for the CD mTLS API listener.
+pub const DEFAULT_CONTROLLER_TLS_CA_CERT: &str = "/etc/mu-cd-controller/tls/ca.crt";
+/// Default `step-ca` server certificate path for the CD mTLS API listener.
+pub const DEFAULT_CONTROLLER_TLS_SERVER_CERT: &str = "/etc/mu-cd-controller/tls/server.crt";
+/// Default `step-ca` server private key path for the CD mTLS API listener.
+pub const DEFAULT_CONTROLLER_TLS_SERVER_KEY: &str = "/etc/mu-cd-controller/tls/server.key";
+
 /// Listener configuration for the CD API.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CdApiConfig {
-    /// Bind address; `None` disables the API (the default).
+    /// Loopback/plaintext bind address (e.g. `127.0.0.1:8444` for local reverse proxy); `None` disables it.
     pub bind_addr: Option<String>,
+    /// Optional `step-ca` mTLS bind address (e.g. `0.0.0.0:8445` for cross-node callers); `None` disables it.
+    pub mtls_bind_addr: Option<String>,
+    /// Path to `step-ca` CA certificate PEM for verifying mTLS client certificates.
+    pub tls_ca_path: PathBuf,
+    /// Path to server certificate PEM for the mTLS API listener.
+    pub tls_server_cert_path: PathBuf,
+    /// Path to server private key PEM for the mTLS API listener.
+    pub tls_server_key_path: PathBuf,
     /// File containing the service-to-service bearer token.
     pub token_file: Option<PathBuf>,
     /// Optional strictly read-only service bearer token resolved fail-closed via
@@ -77,10 +99,31 @@ pub struct CdApiConfig {
     pub auth_introspection: AuthIntrospectionConfig,
 }
 
+impl Default for CdApiConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: None,
+            mtls_bind_addr: None,
+            tls_ca_path: PathBuf::from(DEFAULT_CONTROLLER_TLS_CA_CERT),
+            tls_server_cert_path: PathBuf::from(DEFAULT_CONTROLLER_TLS_SERVER_CERT),
+            tls_server_key_path: PathBuf::from(DEFAULT_CONTROLLER_TLS_SERVER_KEY),
+            token_file: None,
+            readonly_api_token: None,
+            proxy_secret_file: None,
+            operator_users: Vec::new(),
+            auth_introspection: AuthIntrospectionConfig::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for CdApiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CdApiConfig")
             .field("bind_addr", &self.bind_addr)
+            .field("mtls_bind_addr", &self.mtls_bind_addr)
+            .field("tls_ca_path", &self.tls_ca_path)
+            .field("tls_server_cert_path", &self.tls_server_cert_path)
+            .field("tls_server_key_path", &self.tls_server_key_path)
             .field("token_file", &self.token_file)
             .field(
                 "readonly_api_token",
@@ -135,6 +178,47 @@ impl CdApiConfig {
                     "MUCONDE_CD_API_ADDR",
                 ],
             ),
+            mtls_bind_addr: crate::first_non_empty_var(
+                lookup,
+                &[
+                    "MU_CD_CONTROLLER_MTLS_API_ADDR",
+                    "MU_CD_MTLS_API_ADDR",
+                    "MUCONDE_CD_MTLS_API_ADDR",
+                ],
+            ),
+            tls_ca_path: crate::first_non_empty_var(
+                lookup,
+                &[
+                    "MU_CD_CONTROLLER_TLS_CA_CERT",
+                    "MU_CD_TLS_CA_CERT",
+                    "MUCONDE_TLS_CA_CERT",
+                    "TLS_CA_CERT",
+                ],
+            )
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROLLER_TLS_CA_CERT)),
+            tls_server_cert_path: crate::first_non_empty_var(
+                lookup,
+                &[
+                    "MU_CD_CONTROLLER_TLS_SERVER_CERT",
+                    "MU_CD_TLS_SERVER_CERT",
+                    "MUCONDE_TLS_SERVER_CERT",
+                    "TLS_SERVER_CERT",
+                ],
+            )
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROLLER_TLS_SERVER_CERT)),
+            tls_server_key_path: crate::first_non_empty_var(
+                lookup,
+                &[
+                    "MU_CD_CONTROLLER_TLS_SERVER_KEY",
+                    "MU_CD_TLS_SERVER_KEY",
+                    "MUCONDE_TLS_SERVER_KEY",
+                    "TLS_SERVER_KEY",
+                ],
+            )
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROLLER_TLS_SERVER_KEY)),
             token_file: crate::first_non_empty_var(
                 lookup,
                 &[
@@ -1711,7 +1795,50 @@ pub async fn serve(listener: TcpListener, state: CdApiState) -> std::io::Result<
     axum::serve(listener, router(state)).await
 }
 
-/// Binds and spawns the CD API when `config.bind_addr` is set. Returns the bound address.
+/// Serves the `/api/cd/*` router over `tokio-rustls` `TlsAcceptor` (`step-ca` mTLS).
+pub async fn serve_mtls(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    state: CdApiState,
+) -> std::io::Result<()> {
+    let app = router(state);
+    loop {
+        let (tcp_stream, peer_addr) = listener.accept().await?;
+        let acceptor = tls_acceptor.clone();
+        let router = app.clone();
+        tokio::spawn(async move {
+            match acceptor.accept(tcp_stream).await {
+                Ok(tls_stream) => {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let mut svc = router.clone();
+                        async move {
+                            let _ = std::future::poll_fn(|cx| {
+                                <Router as TowerService<Request<Incoming>>>::poll_ready(
+                                    &mut svc, cx,
+                                )
+                            })
+                            .await;
+                            <Router as TowerService<Request<Incoming>>>::call(&mut svc, req).await
+                        }
+                    });
+                    let builder = AutoConnBuilder::new(TokioExecutor::new());
+                    if let Err(err) = builder
+                        .serve_connection_with_upgrades(TokioIo::new(tls_stream), service)
+                        .await
+                    {
+                        tracing::debug!(peer = %peer_addr, error = %err, "CD mTLS connection ended");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(peer = %peer_addr, error = %err, "CD API mTLS handshake failed");
+                }
+            }
+        });
+    }
+}
+
+/// Binds and spawns the CD API when `config.bind_addr` and/or `config.mtls_bind_addr` is set.
+/// Returns the primary bound address and listener handle.
 pub async fn spawn_cd_api(
     config: &CdApiConfig,
     store: Arc<CdStateStore>,
@@ -1719,15 +1846,17 @@ pub async fn spawn_cd_api(
     spawn_cd_api_with_orchestrator(config, store, None).await
 }
 
-/// Binds and spawns the CD API with an attached [`DeploymentOrchestrator`] for `POST /api/cd/deploy`.
+/// Binds and spawns the CD API (`bind_addr` loopback HTTP and/or `mtls_bind_addr` `step-ca` mTLS)
+/// with an attached [`DeploymentOrchestrator`] for `POST /api/cd/deploy`.
 pub async fn spawn_cd_api_with_orchestrator(
     config: &CdApiConfig,
     store: Arc<CdStateStore>,
     orchestrator: Option<Arc<DeploymentOrchestrator>>,
 ) -> std::io::Result<Option<(SocketAddr, tokio::task::JoinHandle<()>)>> {
-    let Some(addr) = config.bind_addr.as_deref() else {
+    if config.bind_addr.is_none() && config.mtls_bind_addr.is_none() {
         return Ok(None);
-    };
+    }
+
     let token = match config.token_file.as_deref() {
         Some(p) => load_token_file(p),
         None => {
@@ -1743,8 +1872,38 @@ pub async fn spawn_cd_api_with_orchestrator(
             None
         }
     };
-    let listener = TcpListener::bind(addr).await?;
-    let local = listener.local_addr()?;
+
+    let plain_listener = match config.bind_addr.as_deref() {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let mtls_pair = match config.mtls_bind_addr.as_deref() {
+        Some(addr) => {
+            let server_cfg = crate::tls::build_tls_server_config(
+                &config.tls_ca_path,
+                &config.tls_server_cert_path,
+                &config.tls_server_key_path,
+            )
+            .map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Failed to initialize CD API mTLS server config: {err}"),
+                )
+            })?;
+            let listener = TcpListener::bind(addr).await?;
+            Some((listener, TlsAcceptor::from(Arc::new(server_cfg))))
+        }
+        None => None,
+    };
+
+    let primary_local = match (&plain_listener, &mtls_pair) {
+        (Some(l), _) => l.local_addr()?,
+        (None, Some((l, _))) => l.local_addr()?,
+        (None, None) => return Ok(None),
+    };
+    let plain_local = plain_listener.as_ref().and_then(|l| l.local_addr().ok());
+    let mtls_local = mtls_pair.as_ref().and_then(|(l, _)| l.local_addr().ok());
+
     let proxy_secret = config
         .proxy_secret_file
         .as_deref()
@@ -1769,15 +1928,45 @@ pub async fn spawn_cd_api_with_orchestrator(
     let sse_client = state.authorizer.introspection_client().cloned();
     let handle = tokio::spawn(async move {
         let sse_handle = sse_client.map(|client| client.spawn_sse_invalidation_listener());
-        if let Err(e) = serve(listener, state).await {
-            tracing::error!(error = %e, "CD API listener stopped");
+        match (plain_listener, mtls_pair) {
+            (Some(plain), Some((mtls_listener, acceptor))) => {
+                let plain_state = state.clone();
+                tokio::select! {
+                    res = serve(plain, plain_state) => {
+                        if let Err(e) = res {
+                            tracing::error!(error = %e, "CD plaintext API listener stopped");
+                        }
+                    }
+                    res = serve_mtls(mtls_listener, acceptor, state) => {
+                        if let Err(e) = res {
+                            tracing::error!(error = %e, "CD mTLS API listener stopped");
+                        }
+                    }
+                }
+            }
+            (Some(plain), None) => {
+                if let Err(e) = serve(plain, state).await {
+                    tracing::error!(error = %e, "CD plaintext API listener stopped");
+                }
+            }
+            (None, Some((mtls_listener, acceptor))) => {
+                if let Err(e) = serve_mtls(mtls_listener, acceptor, state).await {
+                    tracing::error!(error = %e, "CD mTLS API listener stopped");
+                }
+            }
+            (None, None) => {}
         }
         if let Some(h) = sse_handle {
             h.abort();
         }
     });
-    tracing::info!(addr = %local, "mu-cd-controller CD API listening (mu-auth folio + bearer auth)");
-    Ok(Some((local, handle)))
+    if let Some(addr) = plain_local {
+        tracing::info!(addr = %addr, "mu-cd-controller CD API listening (loopback HTTP, mu-auth folio + bearer auth)");
+    }
+    if let Some(addr) = mtls_local {
+        tracing::info!(addr = %addr, "mu-cd-controller CD mTLS API listening (step-ca WebPkiClientVerifier)");
+    }
+    Ok(Some((primary_local, handle)))
 }
 
 #[cfg(test)]
@@ -1999,5 +2188,116 @@ mod tests {
             cfg.auth_introspection.mtls_cert_path,
             Some(PathBuf::from("/etc/mu-cd/client.crt"))
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_cd_api_mtls_listener_accepts_valid_step_ca_client_and_rejects_unauthenticated() {
+        use http_body_util::BodyExt;
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["Test Step CA".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let mut cli_params =
+            rcgen::CertificateParams::new(vec!["mu-ci-controller".into()]).unwrap();
+        cli_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = rcgen::KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let srv_cert_path = dir.path().join("server.crt");
+        let srv_key_path = dir.path().join("server.key");
+        let tok_path = dir.path().join("api.token");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        std::fs::write(&srv_cert_path, srv_cert.pem()).unwrap();
+        std::fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+        std::fs::write(&tok_path, "cd-mtls-token\n").unwrap();
+
+        let cfg = CdApiConfig {
+            bind_addr: None,
+            mtls_bind_addr: Some("127.0.0.1:0".to_string()),
+            tls_ca_path: ca_path.clone(),
+            tls_server_cert_path: srv_cert_path,
+            tls_server_key_path: srv_key_path,
+            token_file: Some(tok_path),
+            ..Default::default()
+        };
+
+        let store = Arc::new(CdStateStore::default());
+        let (addr, handle) = spawn_cd_api(&cfg, store)
+            .await
+            .unwrap()
+            .expect("mTLS listener bound");
+
+        // 1. Authenticated step-ca client succeeds on /api/cd/runs
+        let valid_tls = crate::tls::TlsConfig::from_pem_strings(
+            &ca_pem,
+            cli_cert.pem(),
+            cli_key.serialize_pem(),
+        )
+        .build_tls_connector()
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls_stream = valid_tls.connect(server_name.clone(), tcp).await.unwrap();
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = hyper::Request::builder()
+            .method("GET")
+            .uri("/api/cd/runs")
+            .header("host", "localhost")
+            .header("authorization", "Bearer cd-mtls-token")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+
+        // 2. Unauthenticated TLS client (no client cert) is rejected at TLS handshake or first read
+        let no_cert_tls = crate::tls::TlsConfig {
+            ca_cert_pem: Some(ca_pem),
+            ..Default::default()
+        }
+        .build_tls_connector()
+        .unwrap();
+        let tcp_unauth = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let unauth_res = no_cert_tls.connect(server_name, tcp_unauth).await;
+        if let Ok(stream) = unauth_res {
+            let (mut bad_sender, bad_conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = bad_conn.await;
+            });
+            let bad_req = hyper::Request::builder()
+                .method("GET")
+                .uri("/health")
+                .header("host", "localhost")
+                .body(http_body_util::Empty::<Bytes>::new())
+                .unwrap();
+            assert!(
+                bad_sender.send_request(bad_req).await.is_err(),
+                "unauthenticated TLS client without client cert must be rejected"
+            );
+        }
+
+        handle.abort();
     }
 }

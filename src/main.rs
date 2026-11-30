@@ -23,6 +23,104 @@ use mu_cd_controller::policy_repo::{PolicyRepoConfig, PolicyRepository};
 use mu_cd_controller::slo::MuObserveSloClient;
 use mu_cd_controller::telemetry::{CdTelemetrySink, MuObserveCdSink};
 use mu_cd_controller::tls::TlsConfig;
+use mu_ci_isolation::{apply_daemon_self_sandbox, DaemonSandboxSpec};
+
+fn parse_bool_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !list.contains(&candidate) {
+        list.push(candidate);
+    }
+}
+
+fn build_controller_daemon_sandbox_spec(
+    env_cfg: &ControllerEnvConfig,
+    policy_repo_cfg: &PolicyRepoConfig,
+    cd_api_config: &CdApiConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> DaemonSandboxSpec {
+    let enforce_landlock = first_non_empty_var(
+        lookup,
+        &[
+            "MU_CD_CONTROLLER_ENFORCE_LANDLOCK",
+            "MU_CD_ENFORCE_LANDLOCK",
+            "MUCONDE_ENFORCE_LANDLOCK",
+        ],
+    )
+    .map(|v| parse_bool_flag(&v))
+    .unwrap_or(cfg!(target_os = "linux"));
+
+    let mut read_paths = vec![
+        PathBuf::from("/etc"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        PathBuf::from("/run"),
+    ];
+    for p in [
+        env_cfg.ca_path.as_deref(),
+        env_cfg.client_cert_path.as_deref(),
+        env_cfg.client_key_path.as_deref(),
+        policy_repo_cfg.allowed_signers_path.as_deref(),
+        policy_repo_cfg.deploy_key_path.as_deref(),
+        policy_repo_cfg.known_hosts_path.as_deref(),
+        Some(cd_api_config.tls_ca_path.as_path()),
+        Some(cd_api_config.tls_server_cert_path.as_path()),
+        Some(cd_api_config.tls_server_key_path.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                push_unique_path(&mut read_paths, parent.to_path_buf());
+            }
+        }
+    }
+
+    let mut write_paths = vec![
+        env_cfg.state_dir.clone(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/dev"),
+    ];
+    if let Some(ref repo_dir) = policy_repo_cfg.repo_dir {
+        push_unique_path(&mut read_paths, repo_dir.clone());
+        push_unique_path(&mut write_paths, repo_dir.clone());
+    }
+
+    let exec_paths = vec![
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+    ];
+
+    DaemonSandboxSpec {
+        service_name: "mu-cd-controller".to_string(),
+        memlock_limit_kb: 65_536,
+        enforce_landlock,
+        set_no_new_privs: true,
+        require_selinux: false,
+        require_apparmor: false,
+        read_paths,
+        write_paths,
+        exec_paths,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        scope_abstract_unix: false,
+        scope_signal: false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ControllerEnvConfig {
@@ -235,12 +333,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Starting mu-cd-controller CD control plane"
     );
 
-    let env_cfg = ControllerEnvConfig::from_env_lookup(&|key| std::env::var(key).ok());
+    let env_lookup = |key: &str| std::env::var(key).ok();
+    let env_cfg = ControllerEnvConfig::from_env_lookup(&env_lookup);
 
     let tls_config = TlsConfig {
-        ca_cert_path: env_cfg.ca_path,
-        client_cert_path: env_cfg.client_cert_path,
-        client_key_path: env_cfg.client_key_path,
+        ca_cert_path: env_cfg.ca_path.clone(),
+        client_cert_path: env_cfg.client_cert_path.clone(),
+        client_key_path: env_cfg.client_key_path.clone(),
         ..Default::default()
     };
 
@@ -256,7 +355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let regist_client = Arc::new(HttpMuRegistClient::new(
         &env_cfg.regist_url,
         &tls_config,
-        env_cfg.auth_token,
+        env_cfg.auth_token.clone(),
     )?);
     // Read-only CD state shared by the orchestrator, lease watcher, agent IPC reader and the
     // optional `/api/cd/*` listener.
@@ -267,7 +366,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let policy_repo_cfg = require_policy_repo_config(&|key| std::env::var(key).ok())?;
     let policy_repo = Arc::new(
-        PolicyRepository::new(policy_repo_cfg)
+        PolicyRepository::new(policy_repo_cfg.clone())
             .with_telemetry_sink(cd_sink.clone(), controller_node_id),
     );
     if let Err(err) = policy_repo.verify_startup_local().await {
@@ -291,7 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_state_dir(env_cfg.state_dir.clone())
             .with_policy_repo(policy_repo.clone());
 
-    if let Some(muobserve_addr) = env_cfg.muobserve_addr {
+    if let Some(ref muobserve_addr) = env_cfg.muobserve_addr {
         let slo_client = Arc::new(MuObserveSloClient::new(muobserve_addr, tls_config.clone()));
         orchestrator = orchestrator.with_slo_client(slo_client);
     }
@@ -344,6 +443,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(orchestrator.clone()),
     )
     .await?;
+
+    let sandbox_spec = build_controller_daemon_sandbox_spec(
+        &env_cfg,
+        &policy_repo_cfg,
+        &cd_api_config,
+        &env_lookup,
+    );
+    let sandbox_report = apply_daemon_self_sandbox(&sandbox_spec)?;
+    info!(report = ?sandbox_report, "Applied mu-cd-controller startup self-sandbox");
 
     // Verify policy repository, launch periodic background refresh, and resume any fresh
     // (<10 min) interrupted controller self-upgrade after the HTTP API listener is live.
@@ -570,5 +678,43 @@ mod tests {
         )]);
         let cfg = require_policy_repo_config(&|k| valid.get(k).cloned()).unwrap();
         assert_eq!(cfg.repo_dir.as_deref(), Some(temp.path()));
+    }
+
+    #[test]
+    fn test_build_controller_daemon_sandbox_spec_and_mtls_api_config() {
+        let env = HashMap::from([
+            (
+                "MU_CD_CONTROLLER_STATE_DIR",
+                "/var/lib/mu-cd-controller".to_string(),
+            ),
+            (
+                "MU_CD_DEPLOY_REPO_DIR",
+                "/var/lib/mu-cd-controller/mu-deploy".to_string(),
+            ),
+            ("MU_CD_CONTROLLER_MTLS_API_ADDR", "0.0.0.0:8445".to_string()),
+            ("MU_CD_CONTROLLER_ENFORCE_LANDLOCK", "false".to_string()),
+        ]);
+        let lookup = |k: &str| env.get(k).cloned();
+        let env_cfg = ControllerEnvConfig::from_env_lookup(&lookup);
+        let policy_cfg = PolicyRepoConfig::from_env_lookup(&lookup);
+        let api_cfg = CdApiConfig::from_env_lookup(&lookup);
+
+        assert_eq!(api_cfg.mtls_bind_addr.as_deref(), Some("0.0.0.0:8445"));
+        assert_eq!(
+            api_cfg.tls_ca_path,
+            PathBuf::from("/etc/mu-cd-controller/tls/ca.crt")
+        );
+
+        let spec = build_controller_daemon_sandbox_spec(&env_cfg, &policy_cfg, &api_cfg, &lookup);
+        assert_eq!(spec.service_name, "mu-cd-controller");
+        assert!(!spec.enforce_landlock);
+        assert!(spec.set_no_new_privs);
+        assert_eq!(spec.memlock_limit_kb, 65_536);
+        assert!(spec
+            .write_paths
+            .contains(&PathBuf::from("/var/lib/mu-cd-controller/mu-deploy")));
+        assert!(spec
+            .read_paths
+            .contains(&PathBuf::from("/etc/mu-cd-controller/tls")));
     }
 }
