@@ -9,10 +9,15 @@ repository = "https://github.com/LMA1980/mu-cd-controller"
 [dependencies]
 mu-cd-ipc = { git = "https://github.com/LMA1980/mu-cd-ipc.git", branch = "main" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "198a89b8583163f38868a6081499355ee86708cd" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "process", "net", "signal"] }
 tokio-rustls = "0.26"
 rustls = "0.23"
+rustls-pemfile = "2.2"
 rustls-pki-types = "1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+tower = "0.5"
 fory = "1.7"
 zerocopy = { version = "0.8", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
