@@ -33,6 +33,8 @@ pub const MAX_POLICY_SANDBOX_PIDS: u32 = 256;
 /// Default bounded `RLIMIT_MEMLOCK` ceiling in KiB for isolated test sandboxes (`64 MiB`).
 pub const DEFAULT_POLICY_SANDBOX_MEMLOCK_KB: u64 = 65_536;
 /// Default periodic remote fetch cadence in seconds (`30`).
+/// Maximum bounded recursion depth when verifying chained concurrent 2-parent merge commits.
+const MAX_MERGE_VERIFY_DEPTH: usize = 16;
 pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
 /// Minimum allowed periodic remote fetch cadence in seconds (`5`).
 pub const MIN_REFRESH_INTERVAL_SECS: u64 = 5;
@@ -2421,22 +2423,88 @@ async fn git_tree_oid(repo_dir: &Path, commit_sha: &str) -> Result<String, Polic
     Ok(oid)
 }
 
+async fn git_merge_tree_oid(
+    repo_dir: &Path,
+    p1: &str,
+    p2: &str,
+) -> Result<String, PolicyRepoError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["merge-tree", "--write-tree", p1, p2])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .await
+        .map_err(|e| {
+            PolicyRepoError::Unverified(format!(
+                "failed spawning git merge-tree --write-tree {p1} {p2}: {e}"
+            ))
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(PolicyRepoError::Unverified(format!(
+            "git merge-tree --write-tree failed for ({p1}, {p2}): {} {}",
+            stderr.trim(),
+            stdout.trim()
+        )));
+    }
+    let oid = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PolicyRepoError::Unverified(format!(
+            "unexpected merge-tree OID '{oid}' for ({p1}, {p2})"
+        )));
+    }
+    Ok(oid)
+}
+
 /// Verifies `commit_sha` under strict SSH-only (`allowed_signers`) commit policy:
 ///
 /// 1. **Direct SSH-signed commit (any parent count)**: passes if `commit_sha` carries an SSH
 ///    signature header and isolated `git verify-commit` + `%G? == G` succeed.
 /// 2. **Clean 2-parent PR merge commit fallback**: when direct verification does not pass and
-///    `commit_sha` has strictly 2 parents `(P1, P2)`, passes if and only if:
-///    - `P1` is an ancestor of `P2` (`git merge-base --is-ancestor P1 P2`),
-///    - `commit_sha^{tree} == P2^{tree}` (zero tree delta introduced by the merge commit), and
-///    - `P2` passes direct SSH signature verification (`verify-commit` + `%G? == G`).
-/// 3. All other commits (unsigned, PGP-only, tampered merge tree, non-ancestor `P2`, or
-///    `> 2`-parent octopus merges) fail closed.
+///    `commit_sha` has strictly 2 parents `(P1, P2)`, passes if `P2` passes direct SSH signature
+///    verification (`verify-commit` + `%G? == G`) and either:
+///    - **Fast-forward merge**: `P1` is an ancestor of `P2` and `commit_sha^{tree} == P2^{tree}`, or
+///    - **Concurrent 3-way merge**: `commit_sha^{tree}` equals the conflict-free
+///      `git merge-tree --write-tree P1 P2` result and `P1` passes bounded recursive verification.
+/// 3. All other commits (unsigned, PGP-only, conflicted/evil merges, unsigned parents, merges
+///    exceeding bounded depth, or `> 2`-parent octopus merges) fail closed.
 async fn verify_git_ssh_commit_signature(
     repo_dir: &Path,
     commit_sha: &str,
     allowed_signers: &Path,
 ) -> Result<(), PolicyRepoError> {
+    verify_git_ssh_commit_signature_bounded(
+        repo_dir,
+        commit_sha,
+        allowed_signers,
+        0,
+        MAX_MERGE_VERIFY_DEPTH,
+    )
+    .await
+}
+
+async fn verify_git_ssh_commit_signature_bounded(
+    repo_dir: &Path,
+    commit_sha: &str,
+    allowed_signers: &Path,
+    depth: usize,
+    max_depth: usize,
+) -> Result<(), PolicyRepoError> {
+    if depth > max_depth {
+        return Err(PolicyRepoError::Unverified(format!(
+            "2-parent merge verification exceeded maximum recursion depth ({max_depth}) at {commit_sha}"
+        )));
+    }
+
     let direct_err =
         match verify_single_commit_ssh_signature(repo_dir, commit_sha, allowed_signers).await {
             Ok(()) => return Ok(()),
@@ -2454,20 +2522,6 @@ async fn verify_git_ssh_commit_signature(
     let p1 = &parents[0];
     let p2 = &parents[1];
 
-    if !git_is_ancestor(repo_dir, p1, p2).await? {
-        return Err(PolicyRepoError::Unverified(format!(
-            "2-parent merge commit {commit_sha} rejected: first parent {p1} is not an ancestor of second parent {p2}"
-        )));
-    }
-
-    let merge_tree = git_tree_oid(repo_dir, commit_sha).await?;
-    let p2_tree = git_tree_oid(repo_dir, p2).await?;
-    if merge_tree != p2_tree {
-        return Err(PolicyRepoError::Unverified(format!(
-            "2-parent merge commit {commit_sha} rejected: tree {merge_tree} differs from second parent {p2} tree {p2_tree}"
-        )));
-    }
-
     verify_single_commit_ssh_signature(repo_dir, p2, allowed_signers)
         .await
         .map_err(|p2_err| {
@@ -2476,11 +2530,59 @@ async fn verify_git_ssh_commit_signature(
             ))
         })?;
 
+    let merge_tree = git_tree_oid(repo_dir, commit_sha).await?;
+
+    if git_is_ancestor(repo_dir, p1, p2).await? {
+        let p2_tree = git_tree_oid(repo_dir, p2).await?;
+        if merge_tree != p2_tree {
+            return Err(PolicyRepoError::Unverified(format!(
+                "2-parent merge commit {commit_sha} rejected: tree {merge_tree} differs from second parent {p2} tree {p2_tree}"
+            )));
+        }
+
+        tracing::info!(
+            commit = %commit_sha,
+            verified_parent = %p2,
+            tree = %merge_tree,
+            "Verified clean 2-parent PR merge commit via tree-equivalent SSH-signed second parent"
+        );
+        return Ok(());
+    }
+
+    let expected_tree = git_merge_tree_oid(repo_dir, p1, p2)
+        .await
+        .map_err(|merge_err| {
+            PolicyRepoError::Unverified(format!(
+                "2-parent merge commit {commit_sha} rejected: first parent {p1} is not an ancestor of second parent {p2} and 3-way merge-tree failed ({merge_err})"
+            ))
+        })?;
+    if merge_tree != expected_tree {
+        return Err(PolicyRepoError::Unverified(format!(
+            "2-parent merge commit {commit_sha} rejected: first parent {p1} is not an ancestor of second parent {p2} and tree {merge_tree} differs from clean 3-way merge-tree {expected_tree} of ({p1}, {p2})"
+        )));
+    }
+
+    Box::pin(verify_git_ssh_commit_signature_bounded(
+        repo_dir,
+        p1,
+        allowed_signers,
+        depth + 1,
+        max_depth,
+    ))
+    .await
+    .map_err(|p1_err| {
+        PolicyRepoError::Unverified(format!(
+            "2-parent merge commit {commit_sha} rejected: first parent {p1} failed verification ({p1_err})"
+        ))
+    })?;
+
     tracing::info!(
         commit = %commit_sha,
-        verified_parent = %p2,
+        verified_first_parent = %p1,
+        verified_second_parent = %p2,
         tree = %merge_tree,
-        "Verified clean 2-parent PR merge commit via tree-equivalent SSH-signed second parent"
+        depth,
+        "Verified clean concurrent 2-parent PR merge commit via git merge-tree equivalence"
     );
 
     Ok(())
@@ -3018,6 +3120,407 @@ scenarios:
         );
         let unsigned_err = repo.refresh_and_verify().await.unwrap_err();
         assert!(matches!(unsigned_err, PolicyRepoError::Unverified(_)));
+    }
+
+    #[cfg(unix)]
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[cfg(unix)]
+    fn commit_file(
+        dir: &Path,
+        rel_path: &str,
+        contents: &str,
+        signing_key: Option<&Path>,
+        msg: &str,
+    ) -> String {
+        let target = dir.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&target, contents).unwrap();
+        run_cmd_ok(
+            std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args(["-C", dir.to_str().unwrap(), "add", rel_path]),
+        );
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-C", dir.to_str().unwrap()]);
+        if let Some(key) = signing_key {
+            cmd.args([
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &format!("user.signingkey={}", key.display()),
+                "commit",
+                "-S",
+                "-m",
+                msg,
+            ]);
+        } else {
+            cmd.args(["commit", "-m", msg]);
+        }
+        run_cmd_ok(&mut cmd);
+        git_stdout(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[cfg(unix)]
+    fn setup_concurrent_merge_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let trusted_key = tmp.join("trusted_ed25519");
+        let untrusted_key = tmp.join("untrusted_ed25519");
+        run_cmd_ok(std::process::Command::new("ssh-keygen").args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            trusted_key.to_str().unwrap(),
+        ]));
+        run_cmd_ok(std::process::Command::new("ssh-keygen").args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            untrusted_key.to_str().unwrap(),
+        ]));
+
+        let pub_key = std::fs::read_to_string(tmp.join("trusted_ed25519.pub")).unwrap();
+        let signers_file = tmp.join("allowed_signers");
+        std::fs::write(
+            &signers_file,
+            format!("policy-test@example.invalid {pub_key}"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&signers_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let repo_dir = tmp.join("concurrent-repo");
+        init_signed_policy_repo(
+            &repo_dir,
+            &trusted_key,
+            &signers_file,
+            sample_multi_node_service_yaml(),
+            true,
+        );
+        let base_sha = git_stdout(&repo_dir, &["rev-parse", "HEAD"]);
+        (repo_dir, trusted_key, untrusted_key, signers_file, base_sha)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn concurrent_two_parent_clean_merge_with_ssh_signed_parents_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo_dir, trusted_key, _untrusted_key, signers_file, base_sha) =
+            setup_concurrent_merge_fixture(tmp.path());
+
+        // Branch B from base and commit signed change to contracts/services/svc-b.yml
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-b",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-b.yml",
+            "service: svc-b\n",
+            Some(&trusted_key),
+            "pr-b",
+        );
+
+        // Branch A from base and commit signed change to contracts/services/svc-a.yml
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-a",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-a.yml",
+            "service: svc-a\n",
+            Some(&trusted_key),
+            "pr-a",
+        );
+
+        // Merge pr-a onto main, then unsigned 2-parent merge of pr-b (simulating gh pr merge --merge)
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "main",
+        ]));
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "pr-a",
+        ]));
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "pr-b",
+        ]));
+        let merge_sha = git_stdout(&repo_dir, &["rev-parse", "HEAD"]);
+
+        verify_git_ssh_commit_signature(&repo_dir, &merge_sha, &signers_file)
+            .await
+            .expect("concurrent clean 2-parent merge with signed parents must verify");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn concurrent_two_parent_evil_merge_tree_tampering_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo_dir, trusted_key, _untrusted_key, signers_file, base_sha) =
+            setup_concurrent_merge_fixture(tmp.path());
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-b",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-b.yml",
+            "service: svc-b\n",
+            Some(&trusted_key),
+            "pr-b",
+        );
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-a",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-a.yml",
+            "service: svc-a\n",
+            Some(&trusted_key),
+            "pr-a",
+        );
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "main",
+        ]));
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "pr-a",
+        ]));
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "pr-b",
+        ]));
+        // Inject an unreviewed tree mutation into the unsigned merge commit
+        std::fs::write(repo_dir.join("contracts/services/evil.yml"), "evil: true\n").unwrap();
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "add",
+            "contracts/services/evil.yml",
+        ]));
+        run_cmd_ok(
+            std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-C",
+                    repo_dir.to_str().unwrap(),
+                    "commit",
+                    "-m",
+                    "evil merge",
+                ]),
+        );
+        let merge_sha = git_stdout(&repo_dir, &["rev-parse", "HEAD"]);
+
+        let err = verify_git_ssh_commit_signature(&repo_dir, &merge_sha, &signers_file)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PolicyRepoError::Unverified(ref msg) if msg.contains("differs from clean 3-way merge-tree")),
+            "expected merge-tree mismatch rejection, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn concurrent_two_parent_with_unsigned_first_parent_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo_dir, trusted_key, _untrusted_key, signers_file, base_sha) =
+            setup_concurrent_merge_fixture(tmp.path());
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-b",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-b.yml",
+            "service: svc-b\n",
+            Some(&trusted_key),
+            "pr-b",
+        );
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "main",
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/unsigned-a.yml",
+            "unsigned: true\n",
+            None,
+            "unsigned main commit",
+        );
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "pr-b",
+        ]));
+        let merge_sha = git_stdout(&repo_dir, &["rev-parse", "HEAD"]);
+
+        let err = verify_git_ssh_commit_signature(&repo_dir, &merge_sha, &signers_file)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PolicyRepoError::Unverified(ref msg) if msg.contains("first parent") && msg.contains("failed verification")),
+            "expected unsigned P1 rejection, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn concurrent_two_parent_exceeding_max_recursion_depth_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo_dir, trusted_key, _untrusted_key, signers_file, base_sha) =
+            setup_concurrent_merge_fixture(tmp.path());
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-b",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-b.yml",
+            "service: svc-b\n",
+            Some(&trusted_key),
+            "pr-b",
+        );
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "-b",
+            "pr-a",
+            &base_sha,
+        ]));
+        commit_file(
+            &repo_dir,
+            "contracts/services/svc-a.yml",
+            "service: svc-a\n",
+            Some(&trusted_key),
+            "pr-a",
+        );
+
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "checkout",
+            "main",
+        ]));
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "pr-a",
+        ]));
+        run_cmd_ok(std::process::Command::new("git").args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "pr-b",
+        ]));
+        let merge_sha = git_stdout(&repo_dir, &["rev-parse", "HEAD"]);
+
+        let err =
+            verify_git_ssh_commit_signature_bounded(&repo_dir, &merge_sha, &signers_file, 0, 0)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(err, PolicyRepoError::Unverified(ref msg) if msg.contains("exceeded maximum recursion depth")),
+            "expected recursion depth bound rejection, got: {err}"
+        );
     }
 
     #[test]
