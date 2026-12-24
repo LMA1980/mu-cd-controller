@@ -19,8 +19,8 @@ use crate::tls::TlsConfig;
 /// Default ActionRunner controller URL used across continuous delivery fabric.
 pub const DEFAULT_CONTROLLER_URL: &str = "https://controller.ci.ci.internal:8443";
 
-/// Default maximum wall-clock duration awaiting an eligible idle target node (1800 seconds / 30 minutes).
-pub const DEFAULT_IDLE_WAIT_TIMEOUT_SECS: u64 = 1800;
+/// Default maximum wall-clock duration awaiting an eligible idle target node (7200 seconds / 2 hours).
+pub const DEFAULT_IDLE_WAIT_TIMEOUT_SECS: u64 = 7200;
 
 /// Default initial backoff interval between target-node idle probes (500 ms).
 pub const DEFAULT_IDLE_POLL_INITIAL_MS: u64 = 500;
@@ -868,11 +868,11 @@ mod tests {
     }
 
     #[test]
-    fn test_default_idle_wait_timeout_is_1800_secs() {
-        assert_eq!(DEFAULT_IDLE_WAIT_TIMEOUT_SECS, 1800);
+    fn test_default_idle_wait_timeout_is_7200_secs() {
+        assert_eq!(DEFAULT_IDLE_WAIT_TIMEOUT_SECS, 7200);
         assert_eq!(
             IdleBackoffConfig::default().wait_timeout,
-            Duration::from_secs(1800)
+            Duration::from_secs(7200)
         );
     }
 
