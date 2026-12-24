@@ -1,6 +1,6 @@
 [package]
 name = "mu-cd-controller"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Continuous Delivery control plane orchestrating zero-downtime A/B deployments, lease coordination, and taint enforcement"
 license = "AGPL-3.0-only"

@@ -1600,6 +1600,10 @@ async fn test_post_deploy_multi_node_partial_rollback_returns_422_and_compensate
         "repo": "LMA1980/mu-cd-controller",
         "git_commit": "0123456789abcdef0123456789abcdef01234567",
         "binary_digest": "3".repeat(64),
+        "binary_digests_by_arch": {
+            "x86_64": "3".repeat(64),
+            "riscv64gc": "5".repeat(64)
+        },
         "it_archive_digest": "4".repeat(64),
         "wait": true
     });

@@ -426,11 +426,16 @@ async fn test_zero_trust_deploy_rejects_legacy_policy_fields_with_400() {
     let commit_sha = "a".repeat(40);
 
     // 1. Canonical digest-only request succeeds with zero deprecation warnings.
+    let bin_sha_rv = "5".repeat(64);
     let digest_only = serde_json::json!({
         "repo": "LMA1980/example-service",
         "service": "example-service",
         "git_commit": commit_sha,
         "binary_digest": bin_sha,
+        "binary_digests_by_arch": {
+            "x86_64": bin_sha,
+            "riscv64gc": bin_sha_rv
+        },
         "it_archive_digest": it_sha,
         "bundle_id": "bundle-clean-1",
         "wait": true
@@ -995,10 +1000,24 @@ async fn test_wire_scenario_plan_transmission_v0_3_and_v0_2_compat_and_fail_clos
         .pin_deployment_snapshot("rollout-v3", "example-service", Some(&it_sha), Some("b-3"))
         .await
         .unwrap();
+    let arch_digests = mu_cd_controller::policy_repo::ArchDigestMaps {
+        binary_digests: std::collections::BTreeMap::from([
+            (
+                mu_cd_controller::policy_repo::NodeArch::X86_64,
+                bin_sha.clone(),
+            ),
+            (
+                mu_cd_controller::policy_repo::NodeArch::Riscv64gc,
+                "d".repeat(64),
+            ),
+        ]),
+        it_archive_digests: std::collections::BTreeMap::new(),
+    };
     let outcomes = orch_v3
-        .orchestrate_rollout_with_snapshot(
+        .orchestrate_rollout_with_snapshot_and_arch_digests(
             snap.clone(),
             &bin_sha,
+            Some(&arch_digests),
             Some("LMA1980/example-service"),
             None,
         )
@@ -1034,9 +1053,10 @@ async fn test_wire_scenario_plan_transmission_v0_3_and_v0_2_compat_and_fail_clos
     )
     .with_policy_repo(policy_repo.clone());
     let outcomes_v2 = orch_v2
-        .orchestrate_rollout_with_snapshot(
+        .orchestrate_rollout_with_snapshot_and_arch_digests(
             snap.clone(),
             &bin_sha,
+            Some(&arch_digests),
             Some("LMA1980/example-service"),
             None,
         )
@@ -1063,8 +1083,27 @@ async fn test_wire_scenario_plan_transmission_v0_3_and_v0_2_compat_and_fail_clos
     )
     .with_policy_repo(policy_repo);
     let fail_sha = "e".repeat(64);
+    let fail_arch_digests = mu_cd_controller::policy_repo::ArchDigestMaps {
+        binary_digests: std::collections::BTreeMap::from([
+            (
+                mu_cd_controller::policy_repo::NodeArch::X86_64,
+                fail_sha.clone(),
+            ),
+            (
+                mu_cd_controller::policy_repo::NodeArch::Riscv64gc,
+                fail_sha.clone(),
+            ),
+        ]),
+        it_archive_digests: std::collections::BTreeMap::new(),
+    };
     let outcomes_fail = orch_fail
-        .orchestrate_rollout_with_snapshot(snap, &fail_sha, Some("LMA1980/example-service"), None)
+        .orchestrate_rollout_with_snapshot_and_arch_digests(
+            snap,
+            &fail_sha,
+            Some(&fail_arch_digests),
+            Some("LMA1980/example-service"),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(outcomes_fail.len(), 1);

@@ -1370,9 +1370,31 @@ impl DeploymentOrchestrator {
         default_it_archive_digest: Option<&str>,
         snapshot: Option<&PinnedDeploymentSnapshot>,
         arch_digests: Option<&ArchDigestMaps>,
+        is_static_web: bool,
     ) -> Result<Vec<ResolvedNodeTarget>, OrchestratorError> {
         let has_arch_bin = arch_digests.is_some_and(|m| !m.binary_digests.is_empty());
         let has_arch_it = arch_digests.is_some_and(|m| !m.it_archive_digests.is_empty());
+
+        if let Some(snap) = snapshot {
+            if !is_static_web && !has_arch_bin {
+                let mut distinct_arches = std::collections::BTreeSet::new();
+                for node in targets {
+                    if let Some(arch) = snap.node_arch(node) {
+                        distinct_arches.insert(arch);
+                    }
+                }
+                if distinct_arches.len() > 1 {
+                    let arch_list: Vec<&str> = distinct_arches
+                        .iter()
+                        .map(|a| a.as_canonical_str())
+                        .collect();
+                    return Err(OrchestratorError::DeploymentFailed(format!(
+                        "Heterogeneous multi-arch binary rollout requires binary_digests_by_arch for target architectures: {}",
+                        arch_list.join(", ")
+                    )));
+                }
+            }
+        }
 
         let mut plan = Vec::with_capacity(targets.len());
         for node in targets {
@@ -1484,6 +1506,7 @@ impl DeploymentOrchestrator {
             config.it_archive_digest.as_deref(),
             snapshot.as_deref(),
             arch_digests,
+            config.deployment.is_static_web(&config.service),
         )?;
 
         // Pre-node-1 taint check across ALL distinct participating binary digests
@@ -5343,5 +5366,156 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!pending_self_upgrade_path(&state_dir).exists());
+    }
+
+    fn make_test_snapshot(nodes_yaml: &str, service_yaml: &str) -> PinnedDeploymentSnapshot {
+        let nodes_inventory = crate::policy_repo::NodesInventory::from_yaml_str(nodes_yaml)
+            .expect("valid nodes inventory");
+        let service_contract =
+            crate::policy_repo::PolicyServiceContract::from_yaml_str(service_yaml)
+                .expect("valid service contract");
+        PinnedDeploymentSnapshot {
+            deployment_id: "dep-multiarch-test".to_string(),
+            policy_commit_sha: "a".repeat(40),
+            verified_at_epoch_ms: 1_700_000_000_000,
+            service_contract,
+            nodes_inventory,
+            resolved_node_plans: std::collections::BTreeMap::new(),
+            it_archive_digest: None,
+            bundle_id: None,
+        }
+    }
+
+    #[test]
+    fn test_resolve_rollout_node_targets_rejects_heterogeneous_binary_without_arch_map() {
+        let nodes_yaml = r#"
+nodes:
+  - node_id: "node-a"
+    arch: "x86_64"
+    host: "node-a.example.invalid"
+    max_memlock_kb: 2097152
+    max_slots: 1
+    thread_budget: 2
+    mucd_root: "/srv/mucd"
+  - node_id: "node-b"
+    arch: "x86_64"
+    host: "node-b.example.invalid"
+    max_memlock_kb: 2097152
+    max_slots: 1
+    thread_budget: 2
+    mucd_root: "/srv/mucd"
+  - node_id: "worker-riscv64"
+    arch: "riscv64gc"
+    host: "worker-riscv64.example.invalid"
+    max_memlock_kb: 29360128
+    max_slots: 1
+    thread_budget: 6
+    mucd_root: "/srv/mucd"
+"#;
+        let service_yaml = r#"
+version: "2"
+service: "example-service"
+target_nodes:
+  - "node-a"
+  - "worker-riscv64"
+lease_ttl_seconds: 300
+warmup_timeout_seconds: 30
+bake_window_seconds: 60
+max_error_logs: 0
+max_p99_latency_ms: 250.0
+ab_rules:
+  btrfs_snapshots: true
+  keep_snapshots: 5
+  auto_rollback_on_critical: true
+deployment:
+  binary: "example-service"
+  install_path: "/usr/local/bin/example-service"
+  systemd_unit: "example-service.service"
+  rollout_strategy: "sequential"
+sandbox_ceiling:
+  max_pids: 256
+  max_memlock_kb: 65536
+integration_tests:
+  - "systemd_unit_active"
+  - "smoke_example_service"
+scenarios:
+  - name: "smoke_example_service"
+    test_binary: "smoke_example_service"
+    args: ["--nocapture"]
+    target_url: "http://127.0.0.1:8080"
+    read_only: true
+    timeout_secs: 10
+    restricted_cidrs:
+      - "127.0.0.1/32"
+"#;
+        let snap = make_test_snapshot(nodes_yaml, service_yaml);
+        let default_sha = "1".repeat(64);
+        let hetero = vec!["node-a".to_string(), "worker-riscv64".to_string()];
+
+        // 1. Heterogeneous binary rollout without binary_digests_by_arch fails closed.
+        let err = DeploymentOrchestrator::resolve_rollout_node_targets(
+            &hetero,
+            &default_sha,
+            None,
+            Some(&snap),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OrchestratorError::DeploymentFailed(ref msg)
+                    if msg.contains("Heterogeneous multi-arch binary rollout requires binary_digests_by_arch")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. Homogeneous binary rollout without binary_digests_by_arch succeeds.
+        let homo = vec!["node-a".to_string(), "node-b".to_string()];
+        let homo_plan = DeploymentOrchestrator::resolve_rollout_node_targets(
+            &homo,
+            &default_sha,
+            None,
+            Some(&snap),
+            None,
+            false,
+        )
+        .expect("homogeneous rollout allowed");
+        assert_eq!(homo_plan.len(), 2);
+        assert!(homo_plan.iter().all(|t| t.binary_digest == default_sha));
+
+        // 3. Static web rollout across heterogeneous arches succeeds without binary_digests_by_arch.
+        let web_plan = DeploymentOrchestrator::resolve_rollout_node_targets(
+            &hetero,
+            &default_sha,
+            None,
+            Some(&snap),
+            None,
+            true,
+        )
+        .expect("static web rollout allowed across arches");
+        assert_eq!(web_plan.len(), 2);
+        assert!(web_plan.iter().all(|t| t.binary_digest == default_sha));
+
+        // 4. Heterogeneous binary rollout WITH binary_digests_by_arch succeeds.
+        let mut arch_maps = ArchDigestMaps::default();
+        arch_maps
+            .binary_digests
+            .insert(crate::policy_repo::NodeArch::X86_64, "2".repeat(64));
+        arch_maps
+            .binary_digests
+            .insert(crate::policy_repo::NodeArch::Riscv64gc, "3".repeat(64));
+        let multi_plan = DeploymentOrchestrator::resolve_rollout_node_targets(
+            &hetero,
+            &default_sha,
+            None,
+            Some(&snap),
+            Some(&arch_maps),
+            false,
+        )
+        .expect("multi-arch rollout with digest map succeeds");
+        assert_eq!(multi_plan[0].binary_digest, "2".repeat(64));
+        assert_eq!(multi_plan[1].binary_digest, "3".repeat(64));
     }
 }
