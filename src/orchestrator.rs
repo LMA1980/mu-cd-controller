@@ -48,7 +48,7 @@ use mu_observable_ipc::{OtelLogEntry, TraceContext};
 /// Default MuRegist server URL used across continuous delivery fabric.
 pub const DEFAULT_REGISTRY_URL: &str = "https://registry.ci.ci.internal:8444";
 /// Default writable state directory for controller self-upgrade handoff state.
-pub const DEFAULT_CONTROLLER_STATE_DIR: &str = "/var/lib/muconde";
+pub const DEFAULT_CONTROLLER_STATE_DIR: &str = "/var/lib/mu-cd-controller";
 /// Filename persisted atomically (`0600`) immediately before swapping `mu-cd-controller`.
 pub const PENDING_SELF_UPGRADE_FILENAME: &str = "pending_self_upgrade.json";
 /// Maximum age for resuming a persisted controller self-upgrade handoff (10 minutes).
@@ -57,7 +57,7 @@ pub const PENDING_SELF_UPGRADE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 pub const DEFAULT_AGENT_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Resolves the controller state directory from `MU_CD_CONTROLLER_STATE_DIR` ->
-/// `MUCONDE_STATE_DIR` -> `/var/lib/muconde`.
+/// `MUCONDE_STATE_DIR` -> `/var/lib/mu-cd-controller`.
 #[must_use]
 pub fn resolve_controller_state_dir(lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     crate::first_non_empty_var(lookup, &["MU_CD_CONTROLLER_STATE_DIR", "MUCONDE_STATE_DIR"])
@@ -4959,9 +4959,10 @@ mod tests {
 
     #[test]
     fn test_resolve_controller_state_dir_env_precedence() {
+        assert_eq!(DEFAULT_CONTROLLER_STATE_DIR, "/var/lib/mu-cd-controller");
         assert_eq!(
             resolve_controller_state_dir(&|_| None),
-            PathBuf::from(DEFAULT_CONTROLLER_STATE_DIR)
+            PathBuf::from("/var/lib/mu-cd-controller")
         );
         assert_eq!(
             resolve_controller_state_dir(
